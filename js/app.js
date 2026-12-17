@@ -1,17 +1,17 @@
 // ============================================================
 // MAILJET - Email Jetable Gratuit
-// Fournisseurs : mail.tm / mail.gw (+ proxy) / Guerrilla / DropMail
+// Fournisseurs : mail.tm / mail.gw (+ proxy) / DropMail / Guerrilla
 // ============================================================
 
 const MAILTM_BASES = ['https://api.mail.tm', 'https://api.mail.gw'];
 const DEFAULT_MAILTM = MAILTM_BASES[0];
 const PROXY_CORSPROXY = 'https://corsproxy.io/?url=';
-const PROXY_ALLORIGINS = 'https://api.allorigins.win/raw?url=';
+const PROXY_CODETABS = 'https://api.codetabs.com/v1/proxy?quest=';
 const GUERRILLA_API = 'https://api.guerrillamail.com/ajax.php';
 const DROPMAIL_API = 'https://dropmail.me/api/graphql/web-mailjet-2025';
 
 const STORAGE_KEY = 'mailjet_accounts_v1';
-const REFRESH_INTERVAL = 10000; // 10 secondes
+const REFRESH_INTERVAL = 10000;
 const TOKEN_EXPIRY_MARGIN = 60000;
 const REQUEST_TIMEOUT = 15000;
 
@@ -45,8 +45,26 @@ function hideLoader() { document.getElementById('global-loader').classList.remov
 function closeModal(id) { document.getElementById(id).classList.remove('show'); }
 window.closeModal = closeModal;
 
+function safeUnixToIso(val, fallback = new Date().toISOString()) {
+    const n = parseInt(val, 10);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    try {
+        return new Date(n * 1000).toISOString();
+    } catch {
+        return fallback;
+    }
+}
+
+function safeIso(val, fallback = new Date().toISOString()) {
+    if (!val) return fallback;
+    const d = new Date(val);
+    if (isNaN(d.getTime())) return fallback;
+    return d.toISOString();
+}
+
 function formatTime(dateStr) {
     const date = new Date(dateStr);
+    if (isNaN(date.getTime())) return '';
     const now = new Date();
     const diffMs = now - date;
     const diffMin = Math.floor(diffMs / 60000);
@@ -139,8 +157,8 @@ async function mailtmRequest(path, options = {}) {
     let url = target;
     if (options.proxy === 'corsproxy') {
         url = PROXY_CORSPROXY + encodeURIComponent(target);
-    } else if (options.proxy === 'allorigins') {
-        url = PROXY_ALLORIGINS + encodeURIComponent(target);
+    } else if (options.proxy === 'codetabs') {
+        url = PROXY_CODETABS + encodeURIComponent(target);
     }
 
     const config = {
@@ -232,84 +250,6 @@ async function markMailtmSeen(token, id, base, proxy = null) {
 }
 
 // ============================================================
-// API GUERRILLA MAIL
-// ============================================================
-async function guerrillaFetch(params) {
-    const qs = new URLSearchParams(params).toString();
-    const url = `${GUERRILLA_API}?${qs}`;
-    let response;
-    try {
-        response = await fetchWithTimeout(url, { headers: { 'Accept': 'application/json' } });
-    } catch (err) {
-        if (err.name === 'AbortError') throw new Error('Délai dépassé');
-        const netErr = new Error('Réseau bloqué');
-        netErr.network = true;
-        throw netErr;
-    }
-    if (!response.ok) throw new Error(`Erreur Guerrilla ${response.status}`);
-    return response.json();
-}
-
-async function createGuerrillaAccount() {
-    const data = await guerrillaFetch({
-        f: 'get_email_address', lang: 'fr', agent: 'MailJet'
-    });
-    if (!data || !data.email_addr || !data.sid_token) {
-        throw new Error('Création Guerrilla échouée');
-    }
-    return {
-        email: data.email_addr,
-        provider: 'guerrilla',
-        token: data.sid_token,
-        tokenExpiry: Date.now() + 3600000,
-        createdAt: Date.now(),
-        lastUsed: Date.now(),
-        password: '',
-        invalid: false
-    };
-}
-
-async function getGuerrillaMessages(token) {
-    const data = await guerrillaFetch({
-        f: 'check_email', seq: '0', sid_token: token
-    });
-    const list = Array.isArray(data?.list) ? data.list : [];
-    return list.map(m => ({
-        id: String(m.mail_id),
-        from: { name: m.mail_from || '', address: m.mail_from || '' },
-        to: [],
-        subject: m.mail_subject || '(Sans sujet)',
-        intro: m.mail_excerpt || '',
-        createdAt: new Date(parseInt(m.mail_timestamp, 10) * 1000).toISOString(),
-        seen: String(m.mail_read) === '1'
-    }));
-}
-
-async function getGuerrillaMessage(token, id) {
-    const data = await guerrillaFetch({
-        f: 'fetch_email', email_id: String(id), sid_token: token
-    });
-    const body = data.mail_body || '';
-    const isHtml = /<[a-z][\s\S]*>/i.test(body);
-    return {
-        id: String(data.mail_id || id),
-        from: { name: data.mail_from || '', address: data.mail_from || '' },
-        to: [],
-        subject: data.mail_subject || '(Sans sujet)',
-        text: isHtml ? '' : body,
-        html: isHtml ? [body] : null,
-        createdAt: new Date(parseInt(data.mail_timestamp, 10) * 1000).toISOString(),
-        seen: true
-    };
-}
-
-async function deleteGuerrillaMessage(token, id) {
-    await guerrillaFetch({
-        f: 'del_email', 'email_ids[]': String(id), sid_token: token
-    });
-}
-
-// ============================================================
 // API DROPMAIL.ME
 // ============================================================
 async function dropmailQuery(query, variables = {}) {
@@ -348,11 +288,12 @@ async function createDropmailAccount() {
     if (!session || !session.addresses || !session.addresses.length) {
         throw new Error('Création DropMail échouée');
     }
+    const exp = session.expiresAt ? new Date(session.expiresAt).getTime() : NaN;
     return {
         email: session.addresses[0].address,
         provider: 'dropmail',
         token: session.id,
-        tokenExpiry: new Date(session.expiresAt).getTime() || (Date.now() + 1800000),
+        tokenExpiry: Number.isFinite(exp) ? exp : (Date.now() + 1800000),
         createdAt: Date.now(),
         lastUsed: Date.now(),
         password: '',
@@ -378,7 +319,10 @@ async function getDropmailRawMessages(token) {
             }
         }
     `, { id: token });
-    const addresses = data?.session?.addresses || [];
+    if (!data || !data.session) {
+        throw new Error('Session DropMail expirée');
+    }
+    const addresses = data.session.addresses || [];
     const all = [];
     addresses.forEach(addr => {
         (addr.receivedMail || []).forEach(m => {
@@ -401,7 +345,7 @@ async function getDropmailMessages(token) {
             to: [{ address: m._toAddress }],
             subject: m.subject || '(Sans sujet)',
             intro: textPreview || '(Message HTML)',
-            createdAt: m.createdAt || new Date().toISOString(),
+            createdAt: safeIso(m.createdAt),
             seen: false
         };
     });
@@ -428,7 +372,7 @@ async function getDropmailMessage(token, id) {
         subject: m.subject || '(Sans sujet)',
         text: m.text || '',
         html: htmlArr,
-        createdAt: m.createdAt || new Date().toISOString(),
+        createdAt: safeIso(m.createdAt),
         seen: true
     };
 }
@@ -443,6 +387,98 @@ async function deleteDropmailMessage(token, id) {
     } catch (e) {
         console.warn('Suppression DropMail ignorée:', e.message);
     }
+    if (state.dropmailCache[token]) {
+        delete state.dropmailCache[token][String(id)];
+    }
+}
+
+// ============================================================
+// API GUERRILLA MAIL (améliorée)
+// ============================================================
+async function guerrillaFetch(params) {
+    const qs = new URLSearchParams(params).toString();
+    const url = `${GUERRILLA_API}?${qs}`;
+    let response;
+    try {
+        response = await fetchWithTimeout(url, { headers: { 'Accept': 'application/json' } });
+    } catch (err) {
+        if (err.name === 'AbortError') throw new Error('Délai dépassé');
+        const netErr = new Error('Réseau bloqué');
+        netErr.network = true;
+        throw netErr;
+    }
+    if (!response.ok) throw new Error(`Erreur Guerrilla ${response.status}`);
+    return response.json();
+}
+
+async function createGuerrillaAccount() {
+    const data = await guerrillaFetch({
+        f: 'get_email_address', lang: 'fr', agent: 'MailJet'
+    });
+    if (!data || !data.email_addr || !data.sid_token) {
+        throw new Error('Création Guerrilla échouée');
+    }
+    return {
+        email: data.email_addr,
+        provider: 'guerrilla',
+        token: data.sid_token,
+        tokenExpiry: Date.now() + 3600000,
+        createdAt: Date.now(),
+        lastUsed: Date.now(),
+        password: '',
+        invalid: false
+    };
+}
+
+async function getGuerrillaMessages(token, account) {
+    const data = await guerrillaFetch({
+        f: 'check_email', seq: '0', sid_token: token
+    });
+    if (!data || data.auth === false) {
+        throw new Error('Session Guerrilla expirée');
+    }
+    if (data.sid_token && data.sid_token !== token && account) {
+        updateAccount(account.email, { token: data.sid_token });
+    }
+    if (!Array.isArray(data.list)) {
+        throw new Error('Réponse Guerrilla invalide');
+    }
+    return data.list.map(m => ({
+        id: String(m.mail_id),
+        from: { name: m.mail_from || '', address: m.mail_from || '' },
+        to: [],
+        subject: m.mail_subject || '(Sans sujet)',
+        intro: m.mail_excerpt || '',
+        createdAt: safeUnixToIso(m.mail_timestamp),
+        seen: String(m.mail_read) === '1'
+    }));
+}
+
+async function getGuerrillaMessage(token, id) {
+    const data = await guerrillaFetch({
+        f: 'fetch_email', email_id: String(id), sid_token: token
+    });
+    if (!data || data.auth === false) {
+        throw new Error('Session Guerrilla expirée');
+    }
+    const body = data.mail_body || data.mail_excerpt || '';
+    const isHtml = /<[a-z][\s\S]*>/i.test(body);
+    return {
+        id: String(data.mail_id || id),
+        from: { name: data.mail_from || '', address: data.mail_from || '' },
+        to: [],
+        subject: data.mail_subject || '(Sans sujet)',
+        text: isHtml ? '' : body,
+        html: isHtml ? [body] : null,
+        createdAt: safeUnixToIso(data.mail_timestamp),
+        seen: true
+    };
+}
+
+async function deleteGuerrillaMessage(token, id) {
+    await guerrillaFetch({
+        f: 'del_email', 'email_ids[]': String(id), sid_token: token
+    });
 }
 
 // ============================================================
@@ -506,51 +542,51 @@ async function createNewAddress() {
     showLoader();
     try {
         let account = null;
-        const errors = [];
 
-        // 1) Essayer mail.tm / mail.gw en direct
+        // 1) mail.tm / mail.gw en direct
         for (const base of MAILTM_BASES) {
             if (account) break;
             try {
                 account = await tryCreateViaMailtm(base, null);
             } catch (err) {
-                errors.push(`${base}: ${err.message}`);
                 console.warn('Échec direct', base, err.message);
             }
         }
 
-        // 2) Essayer mail.tm via proxy corsproxy.io
-        if (!account) {
+        // 2) mail.tm via proxies
+        const proxyAttempts = [
+            { base: MAILTM_BASES[0], proxy: 'codetabs' },
+            { base: MAILTM_BASES[0], proxy: 'corsproxy' }
+        ];
+        for (const p of proxyAttempts) {
+            if (account) break;
             try {
-                account = await tryCreateViaMailtm(MAILTM_BASES[0], 'corsproxy');
+                account = await tryCreateViaMailtm(p.base, p.proxy);
             } catch (err) {
-                errors.push(`corsproxy: ${err.message}`);
-                console.warn('Échec corsproxy:', err.message);
+                console.warn(`Échec proxy ${p.proxy}:`, err.message);
             }
         }
 
-        // 3) Essayer Guerrilla Mail
-        if (!account) {
-            try {
-                account = await createGuerrillaAccount();
-            } catch (err) {
-                errors.push(`guerrilla: ${err.message}`);
-                console.warn('Échec Guerrilla:', err.message);
-            }
-        }
-
-        // 4) Essayer DropMail.me
+        // 3) DropMail.me (session par token, résiste aux changements d'IP)
         if (!account) {
             try {
                 account = await createDropmailAccount();
             } catch (err) {
-                errors.push(`dropmail: ${err.message}`);
                 console.warn('Échec DropMail:', err.message);
             }
         }
 
+        // 4) Guerrilla Mail
         if (!account) {
-            throw new Error('Tous les serveurs sont bloqués. Essayez avec un autre navigateur ou désactivez AdBlock.');
+            try {
+                account = await createGuerrillaAccount();
+            } catch (err) {
+                console.warn('Échec Guerrilla:', err.message);
+            }
+        }
+
+        if (!account) {
+            throw new Error('Tous les serveurs sont bloqués. Essayez un autre navigateur ou désactivez AdBlock.');
         }
 
         state.accounts.unshift(account);
@@ -569,12 +605,8 @@ async function createNewAddress() {
             console.error('Refresh post-création échoué:', err);
         }
 
-        const providerLabels = {
-            mailtm: 'Mail.tm',
-            guerrilla: 'Guerrilla Mail',
-            dropmail: 'DropMail'
-        };
-        showToast(`Adresse créée (${providerLabels[account.provider] || account.provider}) !`, 'success');
+        const labels = { mailtm: 'Mail.tm', dropmail: 'DropMail', guerrilla: 'Guerrilla Mail' };
+        showToast(`Adresse créée (${labels[account.provider] || account.provider}) !`, 'success');
         return account;
     } catch (err) {
         console.error('Erreur création:', err);
@@ -666,13 +698,27 @@ async function refreshMessages(silent = false) {
                     throw err;
                 }
             }
-        } else if (provider === 'guerrilla') {
-            messages = await getGuerrillaMessages(account.token);
         } else if (provider === 'dropmail') {
             messages = await getDropmailMessages(account.token);
+        } else if (provider === 'guerrilla') {
+            messages = await getGuerrillaMessages(account.token, account);
         }
 
         if (state.activeEmail !== startEmail) return;
+
+        // Protection anti-disparition :
+        // si le serveur renvoie 0 message alors qu'on en a déjà, on ne les efface pas
+        if (messages.length === 0 && state.messages.length > 0) {
+            if (silent) {
+                updateStatus('ok');
+                return;
+            }
+            if (provider !== 'mailtm') {
+                showToast('Aucun nouveau message reçu', 'info');
+                updateStatus('ok');
+                return;
+            }
+        }
 
         const oldIds = new Set(state.messages.map(m => m.id));
         const newMessages = messages.filter(m => !oldIds.has(m.id));
@@ -862,13 +908,31 @@ async function openMessage(messageId) {
                     console.warn('Marquage lu échoué:', e);
                 }
             }
-        } else if (provider === 'guerrilla') {
-            msg = await getGuerrillaMessage(account.token, messageId);
+        } else if (provider === 'dropmail') {
+            msg = await getDropmailMessage(account.token, messageId);
             const localMsg = state.messages.find(m => m.id === messageId);
             if (localMsg) localMsg.seen = true;
             renderMessages();
-        } else if (provider === 'dropmail') {
-            msg = await getDropmailMessage(account.token, messageId);
+        } else if (provider === 'guerrilla') {
+            try {
+                msg = await getGuerrillaMessage(account.token, messageId);
+            } catch (e) {
+                const localMsg = state.messages.find(m => m.id === messageId);
+                if (localMsg) {
+                    msg = {
+                        id: localMsg.id,
+                        from: localMsg.from,
+                        to: localMsg.to || [],
+                        subject: localMsg.subject,
+                        text: localMsg.intro || 'Impossible de charger le contenu complet.',
+                        html: null,
+                        createdAt: localMsg.createdAt,
+                        seen: true
+                    };
+                } else {
+                    throw e;
+                }
+            }
             const localMsg = state.messages.find(m => m.id === messageId);
             if (localMsg) localMsg.seen = true;
             renderMessages();
@@ -900,9 +964,9 @@ function renderMessageViewer(msg) {
         : '--';
     document.getElementById('message-to').textContent = toStr;
 
-    document.getElementById('message-date').textContent = msg.createdAt
-        ? new Date(msg.createdAt).toLocaleString('fr-FR')
-        : '--';
+    const d = msg.createdAt ? new Date(msg.createdAt) : null;
+    document.getElementById('message-date').textContent =
+        (d && !isNaN(d.getTime())) ? d.toLocaleString('fr-FR') : '--';
 
     const contentEl = document.getElementById('message-content');
     contentEl.innerHTML = '';
@@ -958,10 +1022,10 @@ async function deleteCurrentMessage() {
             const token = await ensureValidToken();
             if (!token) throw new Error('Non connecté');
             await deleteMailtmMessage(token, id, base, proxy);
-        } else if (provider === 'guerrilla') {
-            await deleteGuerrillaMessage(account.token, id);
         } else if (provider === 'dropmail') {
             await deleteDropmailMessage(account.token, id);
+        } else if (provider === 'guerrilla') {
+            await deleteGuerrillaMessage(account.token, id);
         }
 
         state.messages = state.messages.filter(m => m.id !== id);
