@@ -1,11 +1,13 @@
 // ============================================================
-// MAILJET - Email Jetable Gratuit (Basé sur mail.tm)
+// MAILJET - Email Jetable Gratuit (Basé sur mail.tm / mail.gw)
 // ============================================================
 
-const API_BASE = 'https://api.mail.tm';
+const API_BASES = ['https://api.mail.tm', 'https://api.mail.gw'];
+const DEFAULT_API_BASE = API_BASES[0];
 const STORAGE_KEY = 'mailjet_accounts_v1';
 const REFRESH_INTERVAL = 10000; // 10 secondes
 const TOKEN_EXPIRY_MARGIN = 60000; // Marge de 1 minute avant expiration
+const REQUEST_TIMEOUT = 15000; // 15 secondes max par requête
 
 const state = {
     accounts: [],
@@ -28,7 +30,7 @@ function showToast(message, type = 'info') {
     setTimeout(() => {
         toast.classList.add('hide');
         setTimeout(() => toast.remove(), 300);
-    }, 3000);
+    }, 3500);
 }
 
 function showLoader() { document.getElementById('global-loader').classList.add('active'); }
@@ -96,31 +98,53 @@ function getActiveAccount() {
     return state.accounts.find(a => a.email === state.activeEmail) || null;
 }
 
+function getAccountBase(account) {
+    return (account && account.apiBase) || DEFAULT_API_BASE;
+}
+
 // ============================================================
-// API MAIL.TM
+// API MAIL.TM / MAIL.GW
 // ============================================================
 async function apiRequest(path, options = {}) {
-    const url = API_BASE + path;
+    const base = options.base || DEFAULT_API_BASE;
+    const url = base + path;
     const config = {
         method: options.method || 'GET',
         headers: {
-            'Content-Type': 'application/json',
             'Accept': 'application/json',
             ...(options.headers || {})
         }
     };
-    if (options.body !== undefined) config.body = JSON.stringify(options.body);
+
+    if (options.body !== undefined) {
+        if (!config.headers['Content-Type']) {
+            config.headers['Content-Type'] = 'application/json';
+        }
+        config.body = JSON.stringify(options.body);
+    }
     if (options.token) config.headers['Authorization'] = `Bearer ${options.token}`;
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    config.signal = controller.signal;
 
     let response;
     try {
         response = await fetch(url, config);
     } catch (err) {
-        throw new Error('Erreur réseau. Vérifiez votre connexion.');
+        if (err.name === 'AbortError') {
+            throw new Error('Le serveur ne répond pas. Réessayez.');
+        }
+        if (!navigator.onLine) {
+            throw new Error('Vous êtes hors ligne. Vérifiez votre connexion.');
+        }
+        throw new Error('Impossible de joindre le serveur mail. Vérifiez votre connexion ou désactivez votre bloqueur de publicités.');
+    } finally {
+        clearTimeout(timeoutId);
     }
 
     if (response.status === 204) return null;
-    if (response.status === 429) throw new Error('Trop de requêtes. Patientez.');
+    if (response.status === 429) throw new Error('Trop de requêtes. Patientez quelques secondes.');
 
     let data = {};
     try { data = await response.json(); } catch {}
@@ -134,24 +158,40 @@ async function apiRequest(path, options = {}) {
     return data;
 }
 
-async function getDomains() {
-    const data = await apiRequest('/domains');
+async function getDomains(base) {
+    const data = await apiRequest('/domains', { base });
     const domains = data['hydra:member'] || [];
     const active = domains.filter(d => d.isActive !== false);
     if (active.length === 0) throw new Error('Aucun domaine disponible');
     return active;
 }
 
-async function createAccount(address, password) {
+async function findWorkingBase() {
+    let lastError = null;
+    for (const base of API_BASES) {
+        try {
+            const domains = await getDomains(base);
+            return { base, domains };
+        } catch (err) {
+            lastError = err;
+            console.warn(`API ${base} injoignable :`, err.message);
+        }
+    }
+    throw lastError || new Error('Aucun serveur mail disponible');
+}
+
+async function createAccount(address, password, base) {
     return apiRequest('/accounts', {
         method: 'POST',
+        base,
         body: { address, password }
     });
 }
 
-async function loginAccount(address, password) {
+async function loginAccount(address, password, base) {
     const data = await apiRequest('/token', {
         method: 'POST',
+        base,
         body: { address, password }
     });
     return {
@@ -161,23 +201,24 @@ async function loginAccount(address, password) {
     };
 }
 
-async function getMessages(token) {
-    const data = await apiRequest('/messages?page=1', { token });
+async function getMessages(token, base) {
+    const data = await apiRequest('/messages?page=1', { token, base });
     return data['hydra:member'] || [];
 }
 
-async function getMessage(token, id) {
-    return apiRequest(`/messages/${id}`, { token });
+async function getMessage(token, id, base) {
+    return apiRequest(`/messages/${id}`, { token, base });
 }
 
-async function deleteMessage(token, id) {
-    return apiRequest(`/messages/${id}`, { method: 'DELETE', token });
+async function deleteMessage(token, id, base) {
+    return apiRequest(`/messages/${id}`, { method: 'DELETE', token, base });
 }
 
-async function markMessageAsSeen(token, id) {
+async function markMessageAsSeen(token, id, base) {
     return apiRequest(`/messages/${id}`, {
         method: 'PATCH',
         token,
+        base,
         headers: { 'Content-Type': 'application/merge-patch+json' },
         body: { seen: true }
     });
@@ -208,7 +249,7 @@ function generatePassword() {
 async function createNewAddress() {
     showLoader();
     try {
-        const domains = await getDomains();
+        const { base, domains } = await findWorkingBase();
         const domain = domains[0].domain;
 
         let account = null;
@@ -222,10 +263,11 @@ async function createNewAddress() {
             const password = generatePassword();
 
             try {
-                await createAccount(address, password);
+                await createAccount(address, password, base);
                 account = {
                     email: address,
                     password: password,
+                    apiBase: base,
                     createdAt: Date.now(),
                     lastUsed: Date.now(),
                     token: null,
@@ -234,6 +276,8 @@ async function createNewAddress() {
                 };
             } catch (err) {
                 lastError = err;
+                // Si erreur réseau (pas de status HTTP), on arrête les tentatives
+                if (!err.status) break;
             }
         }
 
@@ -263,6 +307,8 @@ async function createNewAddress() {
     } catch (err) {
         console.error('Erreur création:', err);
         showToast(err.message || 'Impossible de créer une adresse', 'error');
+        renderActiveEmail();
+        updateStatus('error', err.message || 'Impossible de créer une adresse');
     } finally {
         hideLoader();
     }
@@ -272,8 +318,9 @@ async function createNewAddress() {
 // LOGIN / TOKEN
 // ============================================================
 async function performLogin(account) {
+    const base = getAccountBase(account);
     try {
-        const result = await loginAccount(account.email, account.password);
+        const result = await loginAccount(account.email, account.password, base);
         updateAccount(account.email, {
             token: result.token,
             tokenExpiry: result.expiresAt,
@@ -282,8 +329,12 @@ async function performLogin(account) {
         });
         return result.token;
     } catch (err) {
-        updateAccount(account.email, { token: null, tokenExpiry: 0, invalid: true });
-        throw new Error('Identifiants invalides pour cette adresse');
+        // On ne marque "invalide" que si le serveur a rejeté les identifiants
+        if (err.status === 401 || err.status === 400) {
+            updateAccount(account.email, { token: null, tokenExpiry: 0, invalid: true });
+            throw new Error('Identifiants invalides pour cette adresse');
+        }
+        throw err;
     }
 }
 
@@ -312,6 +363,7 @@ async function refreshMessages(silent = false) {
     const account = getActiveAccount();
     if (!account) return;
     const startEmail = account.email;
+    const base = getAccountBase(account);
 
     state.isRefreshing = true;
     if (!silent) document.getElementById('btn-refresh')?.classList.add('spinning');
@@ -327,13 +379,12 @@ async function refreshMessages(silent = false) {
 
         let messages;
         try {
-            messages = await getMessages(token);
+            messages = await getMessages(token, base);
         } catch (err) {
             if (err.status === 401) {
-                // Token rejeté par le serveur → on force un re-login
                 try {
                     token = await performLogin(account);
-                    messages = await getMessages(token);
+                    messages = await getMessages(token, base);
                 } catch (e2) {
                     throw new Error('Session expirée. Reconnectez-vous.');
                 }
@@ -342,7 +393,6 @@ async function refreshMessages(silent = false) {
             }
         }
 
-        // Si l'utilisateur a changé de compte pendant la requête, on abandonne
         if (state.activeEmail !== startEmail) return;
 
         const oldIds = new Set(state.messages.map(m => m.id));
@@ -514,16 +564,18 @@ function renderAccounts() {
 async function openMessage(messageId) {
     showLoader();
     try {
+        const account = getActiveAccount();
+        const base = getAccountBase(account);
         const token = await ensureValidToken();
         if (!token) throw new Error('Non connecté');
 
-        const msg = await getMessage(token, messageId);
+        const msg = await getMessage(token, messageId, base);
         state.currentMessageId = messageId;
 
         // Marquer comme lu
         if (!msg.seen) {
             try {
-                await markMessageAsSeen(token, messageId);
+                await markMessageAsSeen(token, messageId, base);
                 const localMsg = state.messages.find(m => m.id === messageId);
                 if (localMsg) localMsg.seen = true;
                 renderMessages();
@@ -605,10 +657,12 @@ async function deleteCurrentMessage() {
 
     showLoader();
     try {
+        const account = getActiveAccount();
+        const base = getAccountBase(account);
         const token = await ensureValidToken();
         if (!token) throw new Error('Non connecté');
 
-        await deleteMessage(token, state.currentMessageId);
+        await deleteMessage(token, state.currentMessageId, base);
         state.messages = state.messages.filter(m => m.id !== state.currentMessageId);
         state.currentMessageId = null;
         renderMessages();
@@ -718,10 +772,14 @@ async function init() {
         }
     });
 
-    // Démarrer
+    // Afficher un état initial propre (évite "Chargement..." bloqué)
     if (state.accounts.length > 0) {
         state.activeEmail = state.accounts[0].email;
-        renderActiveEmail();
+    }
+    renderActiveEmail();
+
+    // Démarrer
+    if (state.accounts.length > 0) {
         await refreshMessages();
     } else {
         await createNewAddress();
