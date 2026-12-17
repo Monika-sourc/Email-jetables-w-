@@ -127,7 +127,9 @@ async function apiRequest(path, options = {}) {
 
     if (!response.ok) {
         const msg = data['hydra:description'] || data.message || data.detail || `Erreur ${response.status}`;
-        throw new Error(msg);
+        const error = new Error(msg);
+        error.status = response.status;
+        throw error;
     }
     return data;
 }
@@ -208,22 +210,20 @@ async function createNewAddress() {
     try {
         const domains = await getDomains();
         const domain = domains[0].domain;
-        
-        let created = false;
+
+        let account = null;
         let attempts = 0;
         let lastError = null;
-        
-        while (!created && attempts < 5) {
+
+        while (!account && attempts < 5) {
             attempts++;
             const localPart = generateLocalPart();
             const address = `${localPart}@${domain}`;
             const password = generatePassword();
-            
+
             try {
                 await createAccount(address, password);
-                created = true;
-                
-                const account = {
+                account = {
                     email: address,
                     password: password,
                     createdAt: Date.now(),
@@ -232,22 +232,34 @@ async function createNewAddress() {
                     tokenExpiry: 0,
                     invalid: false
                 };
-                state.accounts.unshift(account);
-                saveAccounts(state.accounts);
-                state.activeEmail = address;
-                
-                await performLogin(account);
-                await refreshMessages();
-                renderActiveEmail();
-                renderAccounts();
-                showToast('Nouvelle adresse créée !', 'success');
-                return account;
             } catch (err) {
                 lastError = err;
-                // Continue si l'adresse existe déjà
-                if (attempts >= 5) throw lastError;
             }
         }
+
+        if (!account) {
+            throw lastError || new Error('Impossible de créer une adresse');
+        }
+
+        state.accounts.unshift(account);
+        saveAccounts(state.accounts);
+        state.activeEmail = account.email;
+        state.messages = [];
+        state.currentMessageId = null;
+
+        renderActiveEmail();
+        renderMessages();
+        renderAccounts();
+
+        try {
+            await performLogin(account);
+            await refreshMessages();
+        } catch (err) {
+            console.error('Login post-création échoué:', err);
+        }
+
+        showToast('Nouvelle adresse créée !', 'success');
+        return account;
     } catch (err) {
         console.error('Erreur création:', err);
         showToast(err.message || 'Impossible de créer une adresse', 'error');
@@ -278,11 +290,11 @@ async function performLogin(account) {
 async function ensureValidToken() {
     const account = getActiveAccount();
     if (!account) return null;
-    
+
     if (account.token && account.tokenExpiry > Date.now() + TOKEN_EXPIRY_MARGIN) {
         return account.token;
     }
-    
+
     try {
         return await performLogin(account);
     } catch (err) {
@@ -296,34 +308,54 @@ async function ensureValidToken() {
 async function refreshMessages(silent = false) {
     if (state.isRefreshing) return;
     if (!state.activeEmail) return;
-    
+
     const account = getActiveAccount();
     if (!account) return;
-    
+    const startEmail = account.email;
+
     state.isRefreshing = true;
     if (!silent) document.getElementById('btn-refresh')?.classList.add('spinning');
-    
+
     try {
-        const token = await ensureValidToken();
+        let token = await ensureValidToken();
         if (!token) {
             if (account.invalid) {
                 throw new Error('Cette adresse est inaccessible. Créez-en une nouvelle.');
             }
             throw new Error('Non connecté');
         }
-        
-        const messages = await getMessages(token);
+
+        let messages;
+        try {
+            messages = await getMessages(token);
+        } catch (err) {
+            if (err.status === 401) {
+                // Token rejeté par le serveur → on force un re-login
+                try {
+                    token = await performLogin(account);
+                    messages = await getMessages(token);
+                } catch (e2) {
+                    throw new Error('Session expirée. Reconnectez-vous.');
+                }
+            } else {
+                throw err;
+            }
+        }
+
+        // Si l'utilisateur a changé de compte pendant la requête, on abandonne
+        if (state.activeEmail !== startEmail) return;
+
         const oldIds = new Set(state.messages.map(m => m.id));
         const newMessages = messages.filter(m => !oldIds.has(m.id));
-        
+
         state.messages = messages;
         renderMessages();
-        
+
         if (newMessages.length > 0 && oldIds.size > 0 && silent) {
             showToast(`${newMessages.length} nouveau${newMessages.length > 1 ? 'x' : ''} message${newMessages.length > 1 ? 's' : ''} !`, 'success');
             playNotificationSound();
         }
-        
+
         updateStatus('ok');
     } catch (err) {
         console.error('Erreur rafraîchissement:', err);
@@ -390,13 +422,17 @@ function renderActiveEmail() {
         return;
     }
     emailEl.textContent = account.email;
-    updateStatus('ok');
+    if (account.invalid) {
+        updateStatus('error', 'Adresse inaccessible');
+    } else {
+        updateStatus('ok');
+    }
 }
 
 function renderMessages() {
     const list = document.getElementById('messages-list');
     if (!list) return;
-    
+
     if (state.messages.length === 0) {
         list.innerHTML = `
             <div class="empty-state">
@@ -406,14 +442,14 @@ function renderMessages() {
             </div>`;
         return;
     }
-    
+
     list.innerHTML = state.messages.map(msg => {
         const fromName = msg.from?.name || msg.from?.address || 'Inconnu';
         const subject = msg.subject || '(Sans sujet)';
         const intro = msg.intro || msg.text?.substring(0, 100) || '...';
         const isUnread = !msg.seen;
         const time = formatTime(msg.createdAt);
-        
+
         return `
             <div class="message-item ${isUnread ? 'unread' : ''}" data-msg-id="${msg.id}">
                 <div class="message-item-icon"><i class="fa-solid fa-envelope"></i></div>
@@ -425,7 +461,7 @@ function renderMessages() {
                 <div class="message-item-time">${time}</div>
             </div>`;
     }).join('');
-    
+
     list.querySelectorAll('.message-item').forEach(el => {
         el.addEventListener('click', () => openMessage(el.dataset.msgId));
     });
@@ -434,10 +470,10 @@ function renderMessages() {
 function renderAccounts() {
     const badge = document.getElementById('accounts-count');
     if (badge) badge.textContent = state.accounts.length;
-    
+
     const list = document.getElementById('accounts-list');
     if (!list) return;
-    
+
     if (state.accounts.length === 0) {
         list.innerHTML = `
             <div class="empty-state" style="padding: 40px 20px;">
@@ -447,7 +483,7 @@ function renderAccounts() {
             </div>`;
         return;
     }
-    
+
     list.innerHTML = state.accounts.map(acc => {
         const isActive = acc.email === state.activeEmail;
         const isInvalid = acc.invalid === true;
@@ -461,7 +497,7 @@ function renderAccounts() {
                 </div>
             </div>`;
     }).join('');
-    
+
     list.querySelectorAll('.account-item').forEach(el => {
         const email = el.dataset.email;
         el.querySelector('[data-action="switch"]')?.addEventListener('click', () => switchAccount(email));
@@ -480,13 +516,223 @@ async function openMessage(messageId) {
     try {
         const token = await ensureValidToken();
         if (!token) throw new Error('Non connecté');
-        
+
         const msg = await getMessage(token, messageId);
         state.currentMessageId = messageId;
-        
+
         // Marquer comme lu
         if (!msg.seen) {
             try {
                 await markMessageAsSeen(token, messageId);
                 const localMsg = state.messages.find(m => m.id === messageId);
                 if (localMsg) localMsg.seen = true;
+                renderMessages();
+            } catch (e) {
+                console.warn('Marquage lu échoué:', e);
+            }
+        }
+
+        renderMessageViewer(msg);
+        document.getElementById('message-modal').classList.add('show');
+    } catch (err) {
+        console.error('Erreur ouverture message:', err);
+        showToast(err.message || 'Impossible de charger le message', 'error');
+    } finally {
+        hideLoader();
+    }
+}
+
+function renderMessageViewer(msg) {
+    document.getElementById('message-subject').textContent = msg.subject || '(Sans sujet)';
+
+    const fromStr = msg.from
+        ? (msg.from.name && msg.from.address
+            ? `${msg.from.name} <${msg.from.address}>`
+            : (msg.from.name || msg.from.address || '--'))
+        : '--';
+    document.getElementById('message-from').textContent = fromStr;
+
+    const toStr = Array.isArray(msg.to) && msg.to.length > 0
+        ? msg.to.map(t => t.name ? `${t.name} <${t.address}>` : (t.address || '')).filter(Boolean).join(', ')
+        : '--';
+    document.getElementById('message-to').textContent = toStr;
+
+    document.getElementById('message-date').textContent = msg.createdAt
+        ? new Date(msg.createdAt).toLocaleString('fr-FR')
+        : '--';
+
+    const contentEl = document.getElementById('message-content');
+    contentEl.innerHTML = '';
+
+    if (Array.isArray(msg.html) && msg.html.length > 0) {
+        // Rendu HTML dans un iframe sandboxé (sécurité XSS)
+        const htmlContent = msg.html.join('\n');
+        const iframe = document.createElement('iframe');
+        iframe.style.width = '100%';
+        iframe.style.border = 'none';
+        iframe.style.display = 'block';
+        iframe.style.minHeight = '200px';
+        iframe.sandbox = 'allow-same-origin';
+        iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><base target="_blank"><style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 16px; margin: 0; color: #0f172a; line-height: 1.6; font-size: 14px; }
+            a { color: #7c3aed; }
+            img { max-width: 100%; height: auto; }
+            table { max-width: 100%; }
+        </style></head><body>${htmlContent}</body></html>`;
+        iframe.onload = () => {
+            try {
+                const doc = iframe.contentDocument || iframe.contentWindow.document;
+                const h = doc.documentElement.scrollHeight;
+                iframe.style.height = Math.min(Math.max(h, 150), 600) + 'px';
+            } catch (e) {
+                iframe.style.height = '400px';
+            }
+        };
+        contentEl.appendChild(iframe);
+    } else if (msg.text) {
+        const pre = document.createElement('pre');
+        pre.style.cssText = 'white-space: pre-wrap; word-wrap: break-word; padding: 16px; margin: 0; font-family: inherit; font-size: 14px; line-height: 1.6; color: #0f172a;';
+        pre.textContent = msg.text;
+        contentEl.appendChild(pre);
+    } else {
+        contentEl.innerHTML = '<p style="padding: 20px; color: #64748b; text-align: center;">Ce message est vide.</p>';
+    }
+}
+
+async function deleteCurrentMessage() {
+    if (!state.currentMessageId) return;
+    if (!confirm('Supprimer ce message ?')) return;
+
+    showLoader();
+    try {
+        const token = await ensureValidToken();
+        if (!token) throw new Error('Non connecté');
+
+        await deleteMessage(token, state.currentMessageId);
+        state.messages = state.messages.filter(m => m.id !== state.currentMessageId);
+        state.currentMessageId = null;
+        renderMessages();
+        closeModal('message-modal');
+        showToast('Message supprimé', 'success');
+    } catch (err) {
+        console.error('Erreur suppression:', err);
+        showToast(err.message || 'Erreur suppression', 'error');
+    } finally {
+        hideLoader();
+    }
+}
+
+async function switchAccount(email) {
+    const target = state.accounts.find(a => a.email === email);
+    if (!target) return;
+
+    closeModal('accounts-modal');
+    state.activeEmail = email;
+    state.messages = [];
+    state.currentMessageId = null;
+
+    renderActiveEmail();
+    renderMessages();
+    renderAccounts();
+
+    await refreshMessages();
+}
+
+async function deleteAccount(email) {
+    if (!confirm(`Supprimer l'adresse ${email} ?\n\nLes messages de cette adresse ne seront plus accessibles.`)) return;
+
+    removeAccount(email);
+
+    if (state.activeEmail === email) {
+        if (state.accounts.length > 0) {
+            state.activeEmail = state.accounts[0].email;
+            state.messages = [];
+            state.currentMessageId = null;
+            renderActiveEmail();
+            renderMessages();
+            await refreshMessages();
+        } else {
+            state.activeEmail = null;
+            state.messages = [];
+            state.currentMessageId = null;
+            renderActiveEmail();
+            renderMessages();
+            await createNewAddress();
+        }
+    }
+
+    renderAccounts();
+    showToast('Adresse supprimée', 'success');
+}
+
+function copyActiveEmail() {
+    const account = getActiveAccount();
+    if (!account) {
+        showToast('Aucune adresse à copier', 'error');
+        return;
+    }
+    navigator.clipboard.writeText(account.email)
+        .then(() => showToast('Adresse copiée !', 'success'))
+        .catch(() => showToast('Erreur copie', 'error'));
+}
+
+// ============================================================
+// INITIALISATION
+// ============================================================
+async function init() {
+    state.accounts = loadAccounts();
+    renderAccounts();
+
+    // Bindings
+    document.getElementById('btn-copy').addEventListener('click', copyActiveEmail);
+    document.getElementById('email-display').addEventListener('click', copyActiveEmail);
+    document.getElementById('btn-new').addEventListener('click', createNewAddress);
+    document.getElementById('btn-refresh').addEventListener('click', () => refreshMessages());
+    document.getElementById('btn-accounts').addEventListener('click', () => {
+        renderAccounts();
+        document.getElementById('accounts-modal').classList.add('show');
+    });
+    document.getElementById('btn-info').addEventListener('click', () => {
+        document.getElementById('info-modal').classList.add('show');
+    });
+    document.getElementById('btn-delete-message').addEventListener('click', deleteCurrentMessage);
+
+    // Fermer les modales en cliquant sur l'overlay
+    document.querySelectorAll('.modal-overlay').forEach(overlay => {
+        overlay.addEventListener('click', (e) => {
+            if (e.target === overlay) overlay.classList.remove('show');
+        });
+    });
+
+    // Touche Échap
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+            document.querySelectorAll('.modal-overlay.show').forEach(m => m.classList.remove('show'));
+        }
+    });
+
+    // Refresh auto au retour sur l'onglet
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.activeEmail) {
+            refreshMessages(true);
+        }
+    });
+
+    // Démarrer
+    if (state.accounts.length > 0) {
+        state.activeEmail = state.accounts[0].email;
+        renderActiveEmail();
+        await refreshMessages();
+    } else {
+        await createNewAddress();
+    }
+
+    // Auto-refresh
+    startAutoRefresh();
+}
+
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+} else {
+    init();
+}
