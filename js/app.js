@@ -1,18 +1,12 @@
 // ============================================================
-// MAILJET - Email Jetable Gratuit
-// Fournisseurs : mail.tm / mail.gw (+ proxy) / DropMail / Guerrilla
+// MAILJET - Email Jetable Gratuit (Domaine personnalisé)
+// API : Cloudflare Worker + D1 sur zenpaybj.xyz
 // ============================================================
 
-const MAILTM_BASES = ['https://api.mail.tm', 'https://api.mail.gw'];
-const DEFAULT_MAILTM = MAILTM_BASES[0];
-const PROXY_CORSPROXY = 'https://corsproxy.io/?url=';
-const PROXY_CODETABS = 'https://api.codetabs.com/v1/proxy?quest=';
-const GUERRILLA_API = 'https://api.guerrillamail.com/ajax.php';
-const DROPMAIL_API = 'https://dropmail.me/api/graphql/web-mailjet-2025';
-
-const STORAGE_KEY = 'mailjet_accounts_v1';
-const REFRESH_INTERVAL = 10000;
-const TOKEN_EXPIRY_MARGIN = 60000;
+const WORKER_API = 'https://mailjet-api.noreplyinfo-pl.workers.dev';
+const CUSTOM_DOMAIN = 'zenpaybj.xyz';
+const STORAGE_KEY = 'mailjet_accounts_v2';
+const REFRESH_INTERVAL = 10000; // 10 secondes
 const REQUEST_TIMEOUT = 15000;
 
 const state = {
@@ -21,8 +15,7 @@ const state = {
     messages: [],
     currentMessageId: null,
     refreshTimer: null,
-    isRefreshing: false,
-    dropmailCache: {}
+    isRefreshing: false
 };
 
 // ============================================================
@@ -44,23 +37,6 @@ function showLoader() { document.getElementById('global-loader').classList.add('
 function hideLoader() { document.getElementById('global-loader').classList.remove('active'); }
 function closeModal(id) { document.getElementById(id).classList.remove('show'); }
 window.closeModal = closeModal;
-
-function safeUnixToIso(val, fallback = new Date().toISOString()) {
-    const n = parseInt(val, 10);
-    if (!Number.isFinite(n) || n <= 0) return fallback;
-    try {
-        return new Date(n * 1000).toISOString();
-    } catch {
-        return fallback;
-    }
-}
-
-function safeIso(val, fallback = new Date().toISOString()) {
-    if (!val) return fallback;
-    const d = new Date(val);
-    if (isNaN(d.getTime())) return fallback;
-    return d.toISOString();
-}
 
 function formatTime(dateStr) {
     const date = new Date(dateStr);
@@ -85,15 +61,8 @@ function escapeHtml(str) {
     }[m]));
 }
 
-function parseFromHeader(header) {
-    if (!header) return { name: '', address: '' };
-    const match = String(header).match(/^\s*"?([^"<]*)"?\s*<([^>]+)>\s*$/);
-    if (match) return { name: match[1].trim(), address: match[2].trim() };
-    return { name: String(header).trim(), address: String(header).trim() };
-}
-
 // ============================================================
-// STOCKAGE (localStorage)
+// STOCKAGE LOCAL
 // ============================================================
 function loadAccounts() {
     try {
@@ -106,18 +75,10 @@ function loadAccounts() {
 
 function saveAccounts(accounts) {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({ accounts, version: 1 }));
+        localStorage.setItem(STORAGE_KEY, JSON.stringify({ accounts, version: 2 }));
     } catch (e) {
         console.error('Erreur sauvegarde:', e);
-        showToast('Stockage plein, impossible de sauvegarder', 'error');
-    }
-}
-
-function updateAccount(email, updates) {
-    const idx = state.accounts.findIndex(a => a.email === email);
-    if (idx !== -1) {
-        state.accounts[idx] = { ...state.accounts[idx], ...updates };
-        saveAccounts(state.accounts);
+        showToast('Stockage plein', 'error');
     }
 }
 
@@ -128,357 +89,6 @@ function removeAccount(email) {
 
 function getActiveAccount() {
     return state.accounts.find(a => a.email === state.activeEmail) || null;
-}
-
-function getProvider(account) {
-    return (account && account.provider) || 'mailtm';
-}
-
-// ============================================================
-// FETCH AVEC TIMEOUT
-// ============================================================
-async function fetchWithTimeout(url, config = {}) {
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
-    try {
-        return await fetch(url, { ...config, signal: controller.signal });
-    } finally {
-        clearTimeout(timeoutId);
-    }
-}
-
-// ============================================================
-// API MAIL.TM / MAIL.GW
-// ============================================================
-async function mailtmRequest(path, options = {}) {
-    const base = options.base || DEFAULT_MAILTM;
-    const target = base + path;
-
-    let url = target;
-    if (options.proxy === 'corsproxy') {
-        url = PROXY_CORSPROXY + encodeURIComponent(target);
-    } else if (options.proxy === 'codetabs') {
-        url = PROXY_CODETABS + encodeURIComponent(target);
-    }
-
-    const config = {
-        method: options.method || 'GET',
-        headers: {
-            'Accept': 'application/json',
-            ...(options.headers || {})
-        }
-    };
-
-    if (options.body !== undefined) {
-        if (!config.headers['Content-Type']) {
-            config.headers['Content-Type'] = 'application/json';
-        }
-        config.body = JSON.stringify(options.body);
-    }
-    if (options.token) config.headers['Authorization'] = `Bearer ${options.token}`;
-
-    let response;
-    try {
-        response = await fetchWithTimeout(url, config);
-    } catch (err) {
-        if (err.name === 'AbortError') throw new Error('Délai dépassé');
-        if (!navigator.onLine) throw new Error('Vous êtes hors ligne');
-        const netErr = new Error('Réseau bloqué');
-        netErr.network = true;
-        throw netErr;
-    }
-
-    if (response.status === 204) return null;
-    if (response.status === 429) throw new Error('Trop de requêtes');
-
-    let data = {};
-    try { data = await response.json(); } catch {}
-
-    if (!response.ok) {
-        const msg = data['hydra:description'] || data.message || data.detail || `Erreur ${response.status}`;
-        const error = new Error(msg);
-        error.status = response.status;
-        throw error;
-    }
-    return data;
-}
-
-async function getMailtmDomains(base, proxy = null) {
-    const data = await mailtmRequest('/domains', { base, proxy });
-    const domains = data['hydra:member'] || [];
-    const active = domains.filter(d => d.isActive !== false);
-    if (active.length === 0) throw new Error('Aucun domaine');
-    return active;
-}
-
-async function createMailtmAccount(address, password, base, proxy = null) {
-    return mailtmRequest('/accounts', {
-        method: 'POST', base, proxy, body: { address, password }
-    });
-}
-
-async function loginMailtm(address, password, base, proxy = null) {
-    const data = await mailtmRequest('/token', {
-        method: 'POST', base, proxy, body: { address, password }
-    });
-    return {
-        token: data.token,
-        id: data.id,
-        expiresAt: Date.now() + (55 * 60 * 1000)
-    };
-}
-
-async function getMailtmMessages(token, base, proxy = null) {
-    const data = await mailtmRequest('/messages?page=1', { token, base, proxy });
-    return data['hydra:member'] || [];
-}
-
-async function getMailtmMessage(token, id, base, proxy = null) {
-    return mailtmRequest(`/messages/${id}`, { token, base, proxy });
-}
-
-async function deleteMailtmMessage(token, id, base, proxy = null) {
-    return mailtmRequest(`/messages/${id}`, { method: 'DELETE', token, base, proxy });
-}
-
-async function markMailtmSeen(token, id, base, proxy = null) {
-    return mailtmRequest(`/messages/${id}`, {
-        method: 'PATCH', token, base, proxy,
-        headers: { 'Content-Type': 'application/merge-patch+json' },
-        body: { seen: true }
-    });
-}
-
-// ============================================================
-// API DROPMAIL.ME
-// ============================================================
-async function dropmailQuery(query, variables = {}) {
-    let response;
-    try {
-        response = await fetchWithTimeout(DROPMAIL_API, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
-            body: JSON.stringify({ query, variables })
-        });
-    } catch (err) {
-        if (err.name === 'AbortError') throw new Error('Délai dépassé');
-        const netErr = new Error('Réseau bloqué');
-        netErr.network = true;
-        throw netErr;
-    }
-    if (!response.ok) throw new Error(`Erreur DropMail ${response.status}`);
-    const json = await response.json();
-    if (json.errors && json.errors.length) {
-        throw new Error(json.errors[0].message || 'Erreur GraphQL');
-    }
-    return json.data;
-}
-
-async function createDropmailAccount() {
-    const data = await dropmailQuery(`
-        mutation {
-            introduceSession {
-                id
-                expiresAt
-                addresses { address }
-            }
-        }
-    `);
-    const session = data?.introduceSession;
-    if (!session || !session.addresses || !session.addresses.length) {
-        throw new Error('Création DropMail échouée');
-    }
-    const exp = session.expiresAt ? new Date(session.expiresAt).getTime() : NaN;
-    return {
-        email: session.addresses[0].address,
-        provider: 'dropmail',
-        token: session.id,
-        tokenExpiry: Number.isFinite(exp) ? exp : (Date.now() + 1800000),
-        createdAt: Date.now(),
-        lastUsed: Date.now(),
-        password: '',
-        invalid: false
-    };
-}
-
-async function getDropmailRawMessages(token) {
-    const data = await dropmailQuery(`
-        query ($id: String!) {
-            session(id: $id) {
-                addresses {
-                    address
-                    receivedMail {
-                        id
-                        headerFrom
-                        subject
-                        text
-                        html
-                        createdAt
-                    }
-                }
-            }
-        }
-    `, { id: token });
-    if (!data || !data.session) {
-        throw new Error('Session DropMail expirée');
-    }
-    const addresses = data.session.addresses || [];
-    const all = [];
-    addresses.forEach(addr => {
-        (addr.receivedMail || []).forEach(m => {
-            all.push({ ...m, _toAddress: addr.address });
-        });
-    });
-    return all;
-}
-
-async function getDropmailMessages(token) {
-    const raw = await getDropmailRawMessages(token);
-    state.dropmailCache[token] = {};
-    const list = raw.map(m => {
-        const parsed = parseFromHeader(m.headerFrom);
-        state.dropmailCache[token][String(m.id)] = m;
-        const textPreview = (m.text || '').replace(/\s+/g, ' ').slice(0, 120);
-        return {
-            id: String(m.id),
-            from: parsed,
-            to: [{ address: m._toAddress }],
-            subject: m.subject || '(Sans sujet)',
-            intro: textPreview || '(Message HTML)',
-            createdAt: safeIso(m.createdAt),
-            seen: false
-        };
-    });
-    list.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
-    return list;
-}
-
-async function getDropmailMessage(token, id) {
-    const cache = state.dropmailCache[token];
-    let m = cache ? cache[String(id)] : null;
-    if (!m) {
-        await getDropmailMessages(token);
-        m = state.dropmailCache[token]?.[String(id)];
-    }
-    if (!m) throw new Error('Message introuvable');
-    const parsed = parseFromHeader(m.headerFrom);
-    let htmlArr = null;
-    if (Array.isArray(m.html)) htmlArr = m.html;
-    else if (typeof m.html === 'string' && m.html.trim()) htmlArr = [m.html];
-    return {
-        id: String(m.id),
-        from: parsed,
-        to: [],
-        subject: m.subject || '(Sans sujet)',
-        text: m.text || '',
-        html: htmlArr,
-        createdAt: safeIso(m.createdAt),
-        seen: true
-    };
-}
-
-async function deleteDropmailMessage(token, id) {
-    try {
-        await dropmailQuery(`
-            mutation ($sessionId: String!, $mailId: String!) {
-                deleteMail(sessionId: $sessionId, mailId: $mailId)
-            }
-        `, { sessionId: token, mailId: String(id) });
-    } catch (e) {
-        console.warn('Suppression DropMail ignorée:', e.message);
-    }
-    if (state.dropmailCache[token]) {
-        delete state.dropmailCache[token][String(id)];
-    }
-}
-
-// ============================================================
-// API GUERRILLA MAIL (améliorée)
-// ============================================================
-async function guerrillaFetch(params) {
-    const qs = new URLSearchParams(params).toString();
-    const url = `${GUERRILLA_API}?${qs}`;
-    let response;
-    try {
-        response = await fetchWithTimeout(url, { headers: { 'Accept': 'application/json' } });
-    } catch (err) {
-        if (err.name === 'AbortError') throw new Error('Délai dépassé');
-        const netErr = new Error('Réseau bloqué');
-        netErr.network = true;
-        throw netErr;
-    }
-    if (!response.ok) throw new Error(`Erreur Guerrilla ${response.status}`);
-    return response.json();
-}
-
-async function createGuerrillaAccount() {
-    const data = await guerrillaFetch({
-        f: 'get_email_address', lang: 'fr', agent: 'MailJet'
-    });
-    if (!data || !data.email_addr || !data.sid_token) {
-        throw new Error('Création Guerrilla échouée');
-    }
-    return {
-        email: data.email_addr,
-        provider: 'guerrilla',
-        token: data.sid_token,
-        tokenExpiry: Date.now() + 3600000,
-        createdAt: Date.now(),
-        lastUsed: Date.now(),
-        password: '',
-        invalid: false
-    };
-}
-
-async function getGuerrillaMessages(token, account) {
-    const data = await guerrillaFetch({
-        f: 'check_email', seq: '0', sid_token: token
-    });
-    if (!data || data.auth === false) {
-        throw new Error('Session Guerrilla expirée');
-    }
-    if (data.sid_token && data.sid_token !== token && account) {
-        updateAccount(account.email, { token: data.sid_token });
-    }
-    if (!Array.isArray(data.list)) {
-        throw new Error('Réponse Guerrilla invalide');
-    }
-    return data.list.map(m => ({
-        id: String(m.mail_id),
-        from: { name: m.mail_from || '', address: m.mail_from || '' },
-        to: [],
-        subject: m.mail_subject || '(Sans sujet)',
-        intro: m.mail_excerpt || '',
-        createdAt: safeUnixToIso(m.mail_timestamp),
-        seen: String(m.mail_read) === '1'
-    }));
-}
-
-async function getGuerrillaMessage(token, id) {
-    const data = await guerrillaFetch({
-        f: 'fetch_email', email_id: String(id), sid_token: token
-    });
-    if (!data || data.auth === false) {
-        throw new Error('Session Guerrilla expirée');
-    }
-    const body = data.mail_body || data.mail_excerpt || '';
-    const isHtml = /<[a-z][\s\S]*>/i.test(body);
-    return {
-        id: String(data.mail_id || id),
-        from: { name: data.mail_from || '', address: data.mail_from || '' },
-        to: [],
-        subject: data.mail_subject || '(Sans sujet)',
-        text: isHtml ? '' : body,
-        html: isHtml ? [body] : null,
-        createdAt: safeUnixToIso(data.mail_timestamp),
-        seen: true
-    };
-}
-
-async function deleteGuerrillaMessage(token, id) {
-    await guerrillaFetch({
-        f: 'del_email', 'email_ids[]': String(id), sid_token: token
-    });
 }
 
 // ============================================================
@@ -496,170 +106,95 @@ function generateLocalPart() {
     return `${name}${sep}${word}${num}`;
 }
 
-function generatePassword() {
-    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!@#$%^&*';
-    let pw = '';
-    for (let i = 0; i < 24; i++) pw += chars.charAt(Math.floor(Math.random() * chars.length));
-    return pw;
-}
+function createNewAddress() {
+    const email = `${generateLocalPart()}@${CUSTOM_DOMAIN}`;
+    const account = {
+        email,
+        provider: 'custom',
+        createdAt: Date.now(),
+        lastUsed: Date.now(),
+        invalid: false
+    };
 
-async function tryCreateViaMailtm(base, proxy = null) {
-    const domains = await getMailtmDomains(base, proxy);
-    const domain = domains[0].domain;
+    state.accounts.unshift(account);
+    saveAccounts(state.accounts);
+    state.activeEmail = account.email;
+    state.messages = [];
+    state.currentMessageId = null;
 
-    let account = null;
-    let lastError = null;
+    renderActiveEmail();
+    renderMessages();
+    renderAccounts();
 
-    for (let attempts = 0; attempts < 4 && !account; attempts++) {
-        const address = `${generateLocalPart()}@${domain}`;
-        const password = generatePassword();
-        try {
-            await createMailtmAccount(address, password, base, proxy);
-            account = {
-                email: address,
-                password,
-                provider: 'mailtm',
-                apiBase: base,
-                proxy,
-                token: null,
-                tokenExpiry: 0,
-                createdAt: Date.now(),
-                lastUsed: Date.now(),
-                invalid: false
-            };
-        } catch (err) {
-            lastError = err;
-            if (err.network) throw err;
-            if (err.status === 429) throw err;
-        }
-    }
-
-    if (!account) throw lastError || new Error('Création impossible');
+    showToast(`Nouvelle adresse @${CUSTOM_DOMAIN} créée !`, 'success');
+    refreshMessages(true);
     return account;
 }
 
-async function createNewAddress() {
-    showLoader();
+// ============================================================
+// API CLOUDFLARE WORKER
+// ============================================================
+async function workerFetch(path, options = {}) {
+    const url = WORKER_API + path;
+    const config = {
+        method: options.method || 'GET',
+        headers: {
+            'Accept': 'application/json',
+            ...(options.headers || {})
+        }
+    };
+
+    if (options.body !== undefined) {
+        config.headers['Content-Type'] = 'application/json';
+        config.body = JSON.stringify(options.body);
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    config.signal = controller.signal;
+
+    let response;
     try {
-        let account = null;
-
-        // 1) mail.tm / mail.gw en direct
-        for (const base of MAILTM_BASES) {
-            if (account) break;
-            try {
-                account = await tryCreateViaMailtm(base, null);
-            } catch (err) {
-                console.warn('Échec direct', base, err.message);
-            }
-        }
-
-        // 2) mail.tm via proxies
-        const proxyAttempts = [
-            { base: MAILTM_BASES[0], proxy: 'codetabs' },
-            { base: MAILTM_BASES[0], proxy: 'corsproxy' }
-        ];
-        for (const p of proxyAttempts) {
-            if (account) break;
-            try {
-                account = await tryCreateViaMailtm(p.base, p.proxy);
-            } catch (err) {
-                console.warn(`Échec proxy ${p.proxy}:`, err.message);
-            }
-        }
-
-        // 3) DropMail.me (session par token, résiste aux changements d'IP)
-        if (!account) {
-            try {
-                account = await createDropmailAccount();
-            } catch (err) {
-                console.warn('Échec DropMail:', err.message);
-            }
-        }
-
-        // 4) Guerrilla Mail
-        if (!account) {
-            try {
-                account = await createGuerrillaAccount();
-            } catch (err) {
-                console.warn('Échec Guerrilla:', err.message);
-            }
-        }
-
-        if (!account) {
-            throw new Error('Tous les serveurs sont bloqués. Essayez un autre navigateur ou désactivez AdBlock.');
-        }
-
-        state.accounts.unshift(account);
-        saveAccounts(state.accounts);
-        state.activeEmail = account.email;
-        state.messages = [];
-        state.currentMessageId = null;
-
-        renderActiveEmail();
-        renderMessages();
-        renderAccounts();
-
-        try {
-            await refreshMessages();
-        } catch (err) {
-            console.error('Refresh post-création échoué:', err);
-        }
-
-        const labels = { mailtm: 'Mail.tm', dropmail: 'DropMail', guerrilla: 'Guerrilla Mail' };
-        showToast(`Adresse créée (${labels[account.provider] || account.provider}) !`, 'success');
-        return account;
+        response = await fetch(url, config);
     } catch (err) {
-        console.error('Erreur création:', err);
-        showToast(err.message || 'Impossible de créer une adresse', 'error');
-        renderActiveEmail();
-        updateStatus('error', err.message || 'Création impossible');
+        if (err.name === 'AbortError') {
+            throw new Error('Le serveur ne répond pas. Réessayez.');
+        }
+        if (!navigator.onLine) {
+            throw new Error('Vous êtes hors ligne.');
+        }
+        throw new Error('Impossible de joindre le serveur mail.');
     } finally {
-        hideLoader();
+        clearTimeout(timeoutId);
     }
+
+    let data = {};
+    try { data = await response.json(); } catch {}
+
+    if (!response.ok) {
+        const msg = data.error || `Erreur ${response.status}`;
+        const error = new Error(msg);
+        error.status = response.status;
+        throw error;
+    }
+    return data;
 }
 
-// ============================================================
-// LOGIN / TOKEN
-// ============================================================
-async function performMailtmLogin(account) {
-    const base = account.apiBase || DEFAULT_MAILTM;
-    const proxy = account.proxy || null;
-    try {
-        const result = await loginMailtm(account.email, account.password, base, proxy);
-        updateAccount(account.email, {
-            token: result.token,
-            tokenExpiry: result.expiresAt,
-            lastUsed: Date.now(),
-            invalid: false
-        });
-        return result.token;
-    } catch (err) {
-        if (err.status === 401 || err.status === 400) {
-            updateAccount(account.email, { token: null, tokenExpiry: 0, invalid: true });
-            throw new Error('Identifiants invalides pour cette adresse');
-        }
-        throw err;
-    }
+async function getMessagesFromWorker(email) {
+    const data = await workerFetch(`/messages?to=${encodeURIComponent(email)}`);
+    return Array.isArray(data.messages) ? data.messages : [];
 }
 
-async function ensureValidToken() {
-    const account = getActiveAccount();
-    if (!account) return null;
+async function getMessageFromWorker(id) {
+    return workerFetch(`/message?id=${encodeURIComponent(id)}`);
+}
 
-    const provider = getProvider(account);
-    if (provider === 'guerrilla' || provider === 'dropmail') {
-        return account.token || null;
-    }
+async function markMessageAsSeenWorker(id) {
+    return workerFetch(`/message/seen?id=${encodeURIComponent(id)}`, { method: 'PATCH' });
+}
 
-    if (account.token && account.tokenExpiry > Date.now() + TOKEN_EXPIRY_MARGIN) {
-        return account.token;
-    }
-
-    try {
-        return await performMailtmLogin(account);
-    } catch (err) {
-        return null;
-    }
+async function deleteMessageWorker(id) {
+    return workerFetch(`/message?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
 // ============================================================
@@ -672,53 +207,14 @@ async function refreshMessages(silent = false) {
     const account = getActiveAccount();
     if (!account) return;
     const startEmail = account.email;
-    const provider = getProvider(account);
 
     state.isRefreshing = true;
     if (!silent) document.getElementById('btn-refresh')?.classList.add('spinning');
 
     try {
-        let messages = [];
-
-        if (provider === 'mailtm') {
-            const base = account.apiBase || DEFAULT_MAILTM;
-            const proxy = account.proxy || null;
-            let token = await ensureValidToken();
-            if (!token) {
-                if (account.invalid) throw new Error('Cette adresse est inaccessible. Créez-en une nouvelle.');
-                throw new Error('Non connecté');
-            }
-            try {
-                messages = await getMailtmMessages(token, base, proxy);
-            } catch (err) {
-                if (err.status === 401) {
-                    token = await performMailtmLogin(account);
-                    messages = await getMailtmMessages(token, base, proxy);
-                } else {
-                    throw err;
-                }
-            }
-        } else if (provider === 'dropmail') {
-            messages = await getDropmailMessages(account.token);
-        } else if (provider === 'guerrilla') {
-            messages = await getGuerrillaMessages(account.token, account);
-        }
+        const messages = await getMessagesFromWorker(account.email);
 
         if (state.activeEmail !== startEmail) return;
-
-        // Protection anti-disparition :
-        // si le serveur renvoie 0 message alors qu'on en a déjà, on ne les efface pas
-        if (messages.length === 0 && state.messages.length > 0) {
-            if (silent) {
-                updateStatus('ok');
-                return;
-            }
-            if (provider !== 'mailtm') {
-                showToast('Aucun nouveau message reçu', 'info');
-                updateStatus('ok');
-                return;
-            }
-        }
 
         const oldIds = new Set(state.messages.map(m => m.id));
         const newMessages = messages.filter(m => !oldIds.has(m.id));
@@ -797,8 +293,7 @@ function renderActiveEmail() {
         return;
     }
     emailEl.textContent = account.email;
-    if (account.invalid) updateStatus('error', 'Adresse inaccessible');
-    else updateStatus('ok');
+    updateStatus('ok');
 }
 
 function renderMessages() {
@@ -858,10 +353,9 @@ function renderAccounts() {
 
     list.innerHTML = state.accounts.map(acc => {
         const isActive = acc.email === state.activeEmail;
-        const isInvalid = acc.invalid === true;
         return `
             <div class="account-item ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
-                <div class="account-item-email">${escapeHtml(acc.email)}${isInvalid ? ' <i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b;" title="Identifiants invalides"></i>' : ''}</div>
+                <div class="account-item-email">${escapeHtml(acc.email)}</div>
                 <div class="account-item-actions">
                     ${!isActive ? `<button class="account-item-switch" data-action="switch">Utiliser</button>` : ''}
                     <button class="account-item-btn" data-action="copy" title="Copier"><i class="fa-regular fa-copy"></i></button>
@@ -886,59 +380,20 @@ function renderAccounts() {
 async function openMessage(messageId) {
     showLoader();
     try {
-        const account = getActiveAccount();
-        if (!account) throw new Error('Aucun compte actif');
-        const provider = getProvider(account);
-        let msg;
+        const msg = await getMessageFromWorker(messageId);
+        state.currentMessageId = messageId;
 
-        if (provider === 'mailtm') {
-            const base = account.apiBase || DEFAULT_MAILTM;
-            const proxy = account.proxy || null;
-            const token = await ensureValidToken();
-            if (!token) throw new Error('Non connecté');
-            msg = await getMailtmMessage(token, messageId, base, proxy);
-
-            if (!msg.seen) {
-                try {
-                    await markMailtmSeen(token, messageId, base, proxy);
-                    const localMsg = state.messages.find(m => m.id === messageId);
-                    if (localMsg) localMsg.seen = true;
-                    renderMessages();
-                } catch (e) {
-                    console.warn('Marquage lu échoué:', e);
-                }
-            }
-        } else if (provider === 'dropmail') {
-            msg = await getDropmailMessage(account.token, messageId);
-            const localMsg = state.messages.find(m => m.id === messageId);
-            if (localMsg) localMsg.seen = true;
-            renderMessages();
-        } else if (provider === 'guerrilla') {
+        if (!msg.seen) {
             try {
-                msg = await getGuerrillaMessage(account.token, messageId);
-            } catch (e) {
+                await markMessageAsSeenWorker(messageId);
                 const localMsg = state.messages.find(m => m.id === messageId);
-                if (localMsg) {
-                    msg = {
-                        id: localMsg.id,
-                        from: localMsg.from,
-                        to: localMsg.to || [],
-                        subject: localMsg.subject,
-                        text: localMsg.intro || 'Impossible de charger le contenu complet.',
-                        html: null,
-                        createdAt: localMsg.createdAt,
-                        seen: true
-                    };
-                } else {
-                    throw e;
-                }
+                if (localMsg) localMsg.seen = true;
+                renderMessages();
+            } catch (e) {
+                console.warn('Marquage lu échoué:', e);
             }
-            const localMsg = state.messages.find(m => m.id === messageId);
-            if (localMsg) localMsg.seen = true;
-            renderMessages();
         }
 
-        state.currentMessageId = messageId;
         renderMessageViewer(msg);
         document.getElementById('message-modal').classList.add('show');
     } catch (err) {
@@ -1011,24 +466,8 @@ async function deleteCurrentMessage() {
 
     showLoader();
     try {
-        const account = getActiveAccount();
-        if (!account) throw new Error('Aucun compte actif');
-        const provider = getProvider(account);
-        const id = state.currentMessageId;
-
-        if (provider === 'mailtm') {
-            const base = account.apiBase || DEFAULT_MAILTM;
-            const proxy = account.proxy || null;
-            const token = await ensureValidToken();
-            if (!token) throw new Error('Non connecté');
-            await deleteMailtmMessage(token, id, base, proxy);
-        } else if (provider === 'dropmail') {
-            await deleteDropmailMessage(account.token, id);
-        } else if (provider === 'guerrilla') {
-            await deleteGuerrillaMessage(account.token, id);
-        }
-
-        state.messages = state.messages.filter(m => m.id !== id);
+        await deleteMessageWorker(state.currentMessageId);
+        state.messages = state.messages.filter(m => m.id !== state.currentMessageId);
         state.currentMessageId = null;
         renderMessages();
         closeModal('message-modal');
@@ -1076,7 +515,7 @@ async function deleteAccount(email) {
             state.currentMessageId = null;
             renderActiveEmail();
             renderMessages();
-            await createNewAddress();
+            createNewAddress();
         }
     }
 
@@ -1099,7 +538,8 @@ function copyActiveEmail() {
 // INITIALISATION
 // ============================================================
 async function init() {
-    state.accounts = loadAccounts();
+    state.accounts = loadAccounts().filter(a => a.provider === 'custom' || (a.email && a.email.endsWith('@' + CUSTOM_DOMAIN)));
+    saveAccounts(state.accounts);
     renderAccounts();
 
     document.getElementById('btn-copy').addEventListener('click', copyActiveEmail);
@@ -1135,13 +575,10 @@ async function init() {
 
     if (state.accounts.length > 0) {
         state.activeEmail = state.accounts[0].email;
-    }
-    renderActiveEmail();
-
-    if (state.accounts.length > 0) {
+        renderActiveEmail();
         await refreshMessages();
     } else {
-        await createNewAddress();
+        createNewAddress();
     }
 
     startAutoRefresh();
