@@ -1,6 +1,6 @@
 // ============================================================
-// MAILJET - Email Jetable Gratuit (Domaine personnalisé)
-// API : Cloudflare Worker + D1 sur zenpaybj.xyz
+// MAILJET - Email Jetable Gratuit (Domaine personnalisé + Réponse)
+// API : Cloudflare Worker + D1 + Resend sur zenpaybj.xyz
 // ============================================================
 
 const WORKER_API = 'https://mailjet-api.noreplyinfo-pl.workers.dev';
@@ -14,8 +14,10 @@ const state = {
     activeEmail: null,
     messages: [],
     currentMessageId: null,
+    currentMessage: null,
     refreshTimer: null,
-    isRefreshing: false
+    isRefreshing: false,
+    replyUiReady: false
 };
 
 // ============================================================
@@ -121,6 +123,7 @@ function createNewAddress() {
     state.activeEmail = account.email;
     state.messages = [];
     state.currentMessageId = null;
+    state.currentMessage = null;
 
     renderActiveEmail();
     renderMessages();
@@ -195,6 +198,150 @@ async function markMessageAsSeenWorker(id) {
 
 async function deleteMessageWorker(id) {
     return workerFetch(`/message?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+async function sendReplyFromWorker(payload) {
+    return workerFetch('/send', {
+        method: 'POST',
+        body: payload
+    });
+}
+
+// ============================================================
+// UI RÉPONSE (injectée dynamiquement)
+// ============================================================
+function setupReplyUi() {
+    if (state.replyUiReady) return;
+    const modal = document.querySelector('#message-modal .modal');
+    const footer = document.querySelector('#message-modal .modal-footer');
+    const body = document.querySelector('#message-modal .modal-body');
+    if (!modal || !footer || !body) return;
+
+    // Bouton Répondre dans le footer
+    if (!document.getElementById('btn-reply-message')) {
+        const replyBtn = document.createElement('button');
+        replyBtn.id = 'btn-reply-message';
+        replyBtn.className = 'btn-primary';
+        replyBtn.style.cssText = 'background:#7c3aed;color:#fff;';
+        replyBtn.innerHTML = '<i class="fa-solid fa-reply"></i> Répondre';
+        footer.insertBefore(replyBtn, footer.firstChild);
+        replyBtn.addEventListener('click', openReplyBox);
+    }
+
+    // Boîte de réponse dans le body
+    if (!document.getElementById('reply-box')) {
+        const box = document.createElement('div');
+        box.id = 'reply-box';
+        box.style.cssText = 'display:none;margin-top:16px;padding-top:16px;border-top:1px dashed #e2e8f0;';
+        box.innerHTML = `
+            <div style="font-size:13px;font-weight:700;color:#0f172a;margin-bottom:8px;">
+                <i class="fa-solid fa-reply" style="color:#7c3aed;"></i> Répondre à l'expéditeur
+            </div>
+            <div id="reply-from-info" style="font-size:12px;color:#64748b;margin-bottom:8px;"></div>
+            <textarea id="reply-text" rows="4" placeholder="Écrivez votre réponse..."
+                style="width:100%;padding:12px;border:1px solid #e2e8f0;border-radius:10px;font-family:inherit;font-size:14px;resize:vertical;outline:none;color:#0f172a;"></textarea>
+            <div style="display:flex;gap:10px;margin-top:10px;">
+                <button id="btn-send-reply" class="btn-primary" style="background:#7c3aed;color:#fff;">
+                    <i class="fa-solid fa-paper-plane"></i> Envoyer
+                </button>
+                <button id="btn-cancel-reply" class="btn-secondary" style="background:#f1f5f9;color:#0f172a;border:1px solid #e2e8f0;">
+                    Annuler
+                </button>
+            </div>
+        `;
+        body.appendChild(box);
+
+        document.getElementById('btn-cancel-reply').addEventListener('click', closeReplyBox);
+        document.getElementById('btn-send-reply').addEventListener('click', sendCurrentReply);
+    }
+
+    state.replyUiReady = true;
+}
+
+function openReplyBox() {
+    if (!state.currentMessage) return;
+    setupReplyUi();
+
+    const msg = state.currentMessage;
+    const toAddress = msg.from?.address || '';
+    const account = getActiveAccount();
+
+    if (!toAddress || !toAddress.includes('@')) {
+        showToast("Impossible de répondre : expéditeur inconnu", 'error');
+        return;
+    }
+    if (!account) {
+        showToast("Aucune adresse active", 'error');
+        return;
+    }
+
+    const info = document.getElementById('reply-from-info');
+    if (info) {
+        info.innerHTML = `De : <strong>${escapeHtml(account.email)}</strong> &nbsp;→&nbsp; À : <strong>${escapeHtml(toAddress)}</strong>`;
+    }
+
+    const textarea = document.getElementById('reply-text');
+    if (textarea) {
+        textarea.value = '';
+        textarea.focus();
+    }
+
+    const box = document.getElementById('reply-box');
+    if (box) {
+        box.style.display = 'block';
+        box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }
+}
+
+function closeReplyBox() {
+    const box = document.getElementById('reply-box');
+    if (box) box.style.display = 'none';
+}
+
+async function sendCurrentReply() {
+    const msg = state.currentMessage;
+    const account = getActiveAccount();
+    const textarea = document.getElementById('reply-text');
+    if (!msg || !account || !textarea) return;
+
+    const replyText = textarea.value.trim();
+    if (!replyText) {
+        showToast('Écrivez un message avant d’envoyer', 'error');
+        return;
+    }
+
+    const toAddress = msg.from?.address;
+    if (!toAddress) {
+        showToast('Adresse destinataire introuvable', 'error');
+        return;
+    }
+
+    const originalSubject = msg.subject || '(Sans sujet)';
+    const subject = /^re\s*:/i.test(originalSubject) ? originalSubject : `Re: ${originalSubject}`;
+
+    const btn = document.getElementById('btn-send-reply');
+    if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Envoi...'; }
+
+    showLoader();
+    try {
+        await sendReplyFromWorker({
+            fromLocal: account.email,
+            fromName: 'MailJet',
+            to: toAddress,
+            subject,
+            text: replyText,
+            replyTo: account.email
+        });
+        showToast('Réponse envoyée !', 'success');
+        textarea.value = '';
+        closeReplyBox();
+    } catch (err) {
+        console.error('Erreur envoi réponse:', err);
+        showToast(err.message || "Impossible d'envoyer la réponse", 'error');
+    } finally {
+        hideLoader();
+        if (btn) { btn.disabled = false; btn.innerHTML = '<i class="fa-solid fa-paper-plane"></i> Envoyer'; }
+    }
 }
 
 // ============================================================
@@ -382,6 +529,7 @@ async function openMessage(messageId) {
     try {
         const msg = await getMessageFromWorker(messageId);
         state.currentMessageId = messageId;
+        state.currentMessage = msg;
 
         if (!msg.seen) {
             try {
@@ -394,6 +542,8 @@ async function openMessage(messageId) {
             }
         }
 
+        setupReplyUi();
+        closeReplyBox();
         renderMessageViewer(msg);
         document.getElementById('message-modal').classList.add('show');
     } catch (err) {
@@ -469,6 +619,7 @@ async function deleteCurrentMessage() {
         await deleteMessageWorker(state.currentMessageId);
         state.messages = state.messages.filter(m => m.id !== state.currentMessageId);
         state.currentMessageId = null;
+        state.currentMessage = null;
         renderMessages();
         closeModal('message-modal');
         showToast('Message supprimé', 'success');
@@ -488,6 +639,7 @@ async function switchAccount(email) {
     state.activeEmail = email;
     state.messages = [];
     state.currentMessageId = null;
+    state.currentMessage = null;
 
     renderActiveEmail();
     renderMessages();
@@ -506,6 +658,7 @@ async function deleteAccount(email) {
             state.activeEmail = state.accounts[0].email;
             state.messages = [];
             state.currentMessageId = null;
+            state.currentMessage = null;
             renderActiveEmail();
             renderMessages();
             await refreshMessages();
@@ -513,6 +666,7 @@ async function deleteAccount(email) {
             state.activeEmail = null;
             state.messages = [];
             state.currentMessageId = null;
+            state.currentMessage = null;
             renderActiveEmail();
             renderMessages();
             createNewAddress();
