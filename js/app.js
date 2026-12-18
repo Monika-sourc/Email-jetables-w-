@@ -22,7 +22,7 @@ const state = {
 };
 
 // ============================================================
-// STYLES GLOBAUX (police Cabin + compact)
+// STYLES GLOBAUX (Police Cabin + Interface réduite à 72% + Icônes OK)
 // ============================================================
 function injectGlobalStyles() {
     if (document.getElementById('mailjet-global-style')) return;
@@ -30,8 +30,43 @@ function injectGlobalStyles() {
     style.id = 'mailjet-global-style';
     style.innerHTML = `
         @import url('https://fonts.googleapis.com/css2?family=Cabin:wght@400;500;600;700&display=swap');
-        *, *::before, *::after, html, body, button, input, textarea, select {
+
+        /* Police Cabin pour les textes (sans toucher aux pseudo-éléments FontAwesome) */
+        html, body, #app, button, input, textarea, select, div, span, p, a, h1, h2, h3, h4, small, strong, pre, label {
             font-family: 'Cabin', sans-serif !important;
+        }
+
+        /* Restaurer les polices FontAwesome pour les icônes */
+        i, .fa, .fas, .far, .fab,
+        .fa-solid, .fa-regular, .fa-brands {
+            font-family: "Font Awesome 6 Free", "Font Awesome 6 Brands", "Font Awesome 5 Free", "Font Awesome 5 Brands" !important;
+        }
+        .fa-solid, .fas, i.fa-solid, i.fas {
+            font-family: "Font Awesome 6 Free", "Font Awesome 5 Free" !important;
+            font-weight: 900 !important;
+        }
+        .fa-regular, .far, i.fa-regular, i.far {
+            font-family: "Font Awesome 6 Free", "Font Awesome 5 Free" !important;
+            font-weight: 400 !important;
+        }
+        .fa-brands, .fab, i.fa-brands, i.fab {
+            font-family: "Font Awesome 6 Brands", "Font Awesome 5 Brands" !important;
+            font-weight: 400 !important;
+        }
+
+        /* Réduire toute l'interface #app à ~72% tout en gardant 100% de largeur mobile */
+        #app {
+            zoom: 0.72;
+            width: calc(100% / 0.72);
+            max-width: calc(720px / 0.72);
+            min-height: calc(100vh / 0.72);
+            margin: 0 auto;
+            padding: 16px;
+        }
+
+        /* Modales légèrement plus compactes aussi */
+        .modal-overlay .modal {
+            zoom: 0.85;
         }
     `;
     document.head.appendChild(style);
@@ -344,7 +379,7 @@ async function migrateAccountsTokens() {
 }
 
 // ============================================================
-// UI ADRESSE PERSONNALISÉE (compacte ~60%)
+// UI ADRESSE PERSONNALISÉE (compacte sur 1 ligne)
 // ============================================================
 function setupCustomAddressUi() {
     if (state.customUiReady) return;
@@ -356,14 +391,14 @@ function setupCustomAddressUi() {
     const box = document.createElement('div');
     box.id = 'custom-address-box';
     box.style.cssText = `
-        margin-top: 8px;
-        padding: 6px;
+        margin-top: 10px;
+        padding: 8px;
         background: rgba(255,255,255,0.12);
         border: 1px solid rgba(255,255,255,0.3);
         border-radius: 8px;
         display: flex;
         flex-wrap: nowrap;
-        gap: 5px;
+        gap: 6px;
         align-items: center;
         width: 100%;
         box-sizing: border-box;
@@ -371,10 +406,10 @@ function setupCustomAddressUi() {
     box.innerHTML = `
         <input id="custom-local-input" type="text" placeholder="mon.adresse"
             autocomplete="off" spellcheck="false"
-            style="flex:1; min-width:0; padding:6px 8px; border:none; border-radius:6px; font-size:11px; color:#0f172a; outline:none; background:#ffffff;">
-        <span style="color:#ffffff; font-size:10px; font-weight:600; white-space:nowrap;">@${CUSTOM_DOMAIN}</span>
+            style="flex:1; min-width:0; padding:8px 10px; border:none; border-radius:6px; font-size:13px; color:#0f172a; outline:none; background:#ffffff;">
+        <span style="color:#ffffff; font-size:13px; font-weight:600; white-space:nowrap;">@${CUSTOM_DOMAIN}</span>
         <button id="btn-create-custom" type="button"
-            style="padding:6px 10px; border:none; border-radius:6px; background:#ffffff; color:#5b21b6; font-weight:700; font-size:11px; cursor:pointer; white-space:nowrap;">
+            style="padding:8px 12px; border:none; border-radius:6px; background:#ffffff; color:#5b21b6; font-weight:700; font-size:13px; cursor:pointer; white-space:nowrap;">
             Créer
         </button>
     `;
