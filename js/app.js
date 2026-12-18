@@ -22,6 +22,22 @@ const state = {
 };
 
 // ============================================================
+// STYLES GLOBAUX (police Cabin + compact)
+// ============================================================
+function injectGlobalStyles() {
+    if (document.getElementById('mailjet-global-style')) return;
+    const style = document.createElement('style');
+    style.id = 'mailjet-global-style';
+    style.innerHTML = `
+        @import url('https://fonts.googleapis.com/css2?family=Cabin:wght@400;500;600;700&display=swap');
+        *, *::before, *::after, html, body, button, input, textarea, select {
+            font-family: 'Cabin', sans-serif !important;
+        }
+    `;
+    document.head.appendChild(style);
+}
+
+// ============================================================
 // UTILITAIRES
 // ============================================================
 function showToast(message, type = 'info') {
@@ -198,7 +214,6 @@ async function createCustomAddress(rawLocal) {
 
     const email = `${localClean}@${CUSTOM_DOMAIN}`;
 
-    // Déjà dans notre liste locale ?
     const existing = state.accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
     if (existing) {
         showToast('Adresse déjà dans votre liste', 'info');
@@ -329,7 +344,7 @@ async function migrateAccountsTokens() {
 }
 
 // ============================================================
-// UI ADRESSE PERSONNALISÉE (injectée dynamiquement)
+// UI ADRESSE PERSONNALISÉE (compacte ~60%)
 // ============================================================
 function setupCustomAddressUi() {
     if (state.customUiReady) return;
@@ -341,23 +356,25 @@ function setupCustomAddressUi() {
     const box = document.createElement('div');
     box.id = 'custom-address-box';
     box.style.cssText = `
-        margin-top: 12px;
-        padding: 10px;
+        margin-top: 8px;
+        padding: 6px;
         background: rgba(255,255,255,0.12);
         border: 1px solid rgba(255,255,255,0.3);
-        border-radius: 10px;
+        border-radius: 8px;
         display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
+        flex-wrap: nowrap;
+        gap: 5px;
         align-items: center;
+        width: 100%;
+        box-sizing: border-box;
     `;
     box.innerHTML = `
         <input id="custom-local-input" type="text" placeholder="mon.adresse"
             autocomplete="off" spellcheck="false"
-            style="flex:1; min-width:140px; padding:10px 12px; border:none; border-radius:8px; font-size:14px; color:#0f172a; outline:none; background:#ffffff;">
-        <span style="color:#ffffff; font-size:13px; font-weight:600;">@${CUSTOM_DOMAIN}</span>
+            style="flex:1; min-width:0; padding:6px 8px; border:none; border-radius:6px; font-size:11px; color:#0f172a; outline:none; background:#ffffff;">
+        <span style="color:#ffffff; font-size:10px; font-weight:600; white-space:nowrap;">@${CUSTOM_DOMAIN}</span>
         <button id="btn-create-custom" type="button"
-            style="padding:10px 14px; border:none; border-radius:8px; background:#ffffff; color:#5b21b6; font-weight:700; font-size:13px; cursor:pointer;">
+            style="padding:6px 10px; border:none; border-radius:6px; background:#ffffff; color:#5b21b6; font-weight:700; font-size:11px; cursor:pointer; white-space:nowrap;">
             Créer
         </button>
     `;
@@ -786,7 +803,7 @@ function renderMessageViewer(msg) {
         iframe.sandbox = 'allow-same-origin';
         iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_blank"><style>
             html, body { margin: 0; padding: 0; }
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 14px; color: #0f172a; line-height: 1.6; font-size: 14px; overflow-x: hidden; }
+            body { font-family: 'Cabin', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 14px; color: #0f172a; line-height: 1.6; font-size: 14px; overflow-x: hidden; }
             a { color: #7c3aed; }
             img { max-width: 100%; height: auto; }
             table { max-width: 100%; }
@@ -899,6 +916,8 @@ function copyActiveEmail() {
 // INITIALISATION
 // ============================================================
 async function init() {
+    injectGlobalStyles();
+
     state.accounts = loadAccounts().filter(a => a.provider === 'custom' || (a.email && a.email.endsWith('@' + CUSTOM_DOMAIN)));
     renderAccounts();
 
