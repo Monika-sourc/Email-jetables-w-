@@ -217,7 +217,6 @@ function setupReplyUi() {
     const body = document.querySelector('#message-modal .modal-body');
     if (!modal || !footer || !body) return;
 
-    // Bouton Répondre dans le footer
     if (!document.getElementById('btn-reply-message')) {
         const replyBtn = document.createElement('button');
         replyBtn.id = 'btn-reply-message';
@@ -228,7 +227,6 @@ function setupReplyUi() {
         replyBtn.addEventListener('click', openReplyBox);
     }
 
-    // Boîte de réponse dans le body
     if (!document.getElementById('reply-box')) {
         const box = document.createElement('div');
         box.id = 'reply-box';
@@ -576,16 +574,22 @@ function renderMessageViewer(msg) {
     const contentEl = document.getElementById('message-content');
     contentEl.innerHTML = '';
 
+    const isMobile = window.innerWidth <= 520;
+    const maxBoxHeight = isMobile ? 280 : 450;
+
     if (Array.isArray(msg.html) && msg.html.length > 0) {
         const htmlContent = msg.html.join('\n');
         const iframe = document.createElement('iframe');
         iframe.style.width = '100%';
         iframe.style.border = 'none';
         iframe.style.display = 'block';
-        iframe.style.minHeight = '200px';
+        iframe.style.height = Math.min(maxBoxHeight, 240) + 'px';
+        iframe.style.overflow = 'auto';
+        iframe.setAttribute('scrolling', 'yes');
         iframe.sandbox = 'allow-same-origin';
-        iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><base target="_blank"><style>
-            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 16px; margin: 0; color: #0f172a; line-height: 1.6; font-size: 14px; }
+        iframe.srcdoc = `<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><base target="_blank"><style>
+            html, body { margin: 0; padding: 0; }
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 14px; color: #0f172a; line-height: 1.6; font-size: 14px; overflow-x: hidden; }
             a { color: #7c3aed; }
             img { max-width: 100%; height: auto; }
             table { max-width: 100%; }
@@ -594,15 +598,15 @@ function renderMessageViewer(msg) {
             try {
                 const doc = iframe.contentDocument || iframe.contentWindow.document;
                 const h = doc.documentElement.scrollHeight;
-                iframe.style.height = Math.min(Math.max(h, 150), 600) + 'px';
+                iframe.style.height = Math.min(Math.max(h, 140), maxBoxHeight) + 'px';
             } catch (e) {
-                iframe.style.height = '400px';
+                iframe.style.height = maxBoxHeight + 'px';
             }
         };
         contentEl.appendChild(iframe);
     } else if (msg.text) {
         const pre = document.createElement('pre');
-        pre.style.cssText = 'white-space: pre-wrap; word-wrap: break-word; padding: 16px; margin: 0; font-family: inherit; font-size: 14px; line-height: 1.6; color: #0f172a;';
+        pre.style.cssText = `white-space: pre-wrap; word-wrap: break-word; padding: 14px; margin: 0; font-family: inherit; font-size: 14px; line-height: 1.6; color: #0f172a; max-height: ${maxBoxHeight}px; overflow-y: auto;`;
         pre.textContent = msg.text;
         contentEl.appendChild(pre);
     } else {
