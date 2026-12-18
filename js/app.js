@@ -1,12 +1,12 @@
 // ============================================================
-// MAILJET - Email Jetable Gratuit (Domaine personnalisé + Réponse + Auth token)
+// MAILJET - Email Jetable Gratuit (Domaine perso + Réponse + Auth + Adresse choisie)
 // API : Cloudflare Worker + D1 + Resend sur zenpaybj.xyz
 // ============================================================
 
 const WORKER_API = 'https://mailjet-api.noreplyinfo-pl.workers.dev';
 const CUSTOM_DOMAIN = 'zenpaybj.xyz';
 const STORAGE_KEY = 'mailjet_accounts_v2';
-const REFRESH_INTERVAL = 10000; // 10 secondes
+const REFRESH_INTERVAL = 10000;
 const REQUEST_TIMEOUT = 15000;
 
 const state = {
@@ -17,7 +17,8 @@ const state = {
     currentMessage: null,
     refreshTimer: null,
     isRefreshing: false,
-    replyUiReady: false
+    replyUiReady: false,
+    customUiReady: false
 };
 
 // ============================================================
@@ -100,7 +101,7 @@ function getActiveAccount() {
 }
 
 // ============================================================
-// GÉNÉRATION D'ADRESSE
+// GÉNÉRATION / VALIDATION ADRESSE
 // ============================================================
 const FIRST_NAMES = ['luna', 'max', 'leo', 'zoe', 'alex', 'nova', 'echo', 'kira', 'orion', 'vega', 'atlas', 'juno', 'lyra', 'nyx', 'aria'];
 const WORDS = ['spark', 'wave', 'star', 'moon', 'sun', 'fire', 'wind', 'cloud', 'stone', 'glass', 'light', 'shadow', 'dream', 'swift'];
@@ -114,22 +115,37 @@ function generateLocalPart() {
     return `${name}${sep}${word}${num}`;
 }
 
-async function createNewAddress() {
-    const email = `${generateLocalPart()}@${CUSTOM_DOMAIN}`;
-    const token = generateToken();
+function extractLocalPart(raw) {
+    let s = String(raw || '').trim().toLowerCase();
+    if (!s) return { local: '', error: 'Entrez une adresse' };
 
-    try {
-        await workerFetch('/register', {
-            method: 'POST',
-            token,
-            body: { email }
-        });
-    } catch (err) {
-        console.error('Erreur inscription adresse:', err);
-        showToast(err.message || 'Impossible de créer une adresse', 'error');
-        return null;
+    if (s.includes('@')) {
+        const [local, domain] = s.split('@');
+        if (domain && domain !== CUSTOM_DOMAIN) {
+            return { local: '', error: `Le domaine est fixe : @${CUSTOM_DOMAIN}` };
+        }
+        s = local;
     }
+    return { local: s, error: null };
+}
 
+function isValidLocalPart(local) {
+    if (!local) return false;
+    if (local.length < 3 || local.length > 30) return false;
+    if (!/^[a-z0-9]([a-z0-9._-]*[a-z0-9])?$/.test(local)) return false;
+    if (local.includes('..')) return false;
+    return true;
+}
+
+async function registerAddress(email, token) {
+    await workerFetch('/register', {
+        method: 'POST',
+        token,
+        body: { email }
+    });
+}
+
+async function addAccountToState(email, token) {
     const account = {
         email,
         provider: 'custom',
@@ -138,7 +154,6 @@ async function createNewAddress() {
         lastUsed: Date.now(),
         invalid: false
     };
-
     state.accounts.unshift(account);
     saveAccounts(state.accounts);
     state.activeEmail = account.email;
@@ -150,9 +165,66 @@ async function createNewAddress() {
     renderMessages();
     renderAccounts();
 
-    showToast(`Nouvelle adresse @${CUSTOM_DOMAIN} créée !`, 'success');
     refreshMessages(true);
     return account;
+}
+
+async function createNewAddress() {
+    const email = `${generateLocalPart()}@${CUSTOM_DOMAIN}`;
+    const token = generateToken();
+
+    try {
+        await registerAddress(email, token);
+    } catch (err) {
+        console.error('Erreur inscription adresse:', err);
+        showToast(err.message || 'Impossible de créer une adresse', 'error');
+        return null;
+    }
+
+    await addAccountToState(email, token);
+    showToast(`Nouvelle adresse @${CUSTOM_DOMAIN} créée !`, 'success');
+    return getActiveAccount();
+}
+
+async function createCustomAddress(rawLocal) {
+    const { local, error } = extractLocalPart(rawLocal);
+    if (error) { showToast(error, 'error'); return null; }
+
+    const localClean = local.trim();
+    if (!isValidLocalPart(localClean)) {
+        showToast('Format invalide : 3-30 caractères, lettres/chiffres/._-', 'error');
+        return null;
+    }
+
+    const email = `${localClean}@${CUSTOM_DOMAIN}`;
+
+    // Déjà dans notre liste locale ?
+    const existing = state.accounts.find(a => a.email.toLowerCase() === email.toLowerCase());
+    if (existing) {
+        showToast('Adresse déjà dans votre liste', 'info');
+        await switchAccount(existing.email);
+        return existing;
+    }
+
+    const token = generateToken();
+    showLoader();
+    try {
+        await registerAddress(email, token);
+    } catch (err) {
+        console.error('Erreur inscription adresse perso:', err);
+        if (err.status === 409) {
+            showToast('Cette adresse est déjà utilisée sur un autre appareil', 'error');
+        } else {
+            showToast(err.message || 'Impossible de créer cette adresse', 'error');
+        }
+        return null;
+    } finally {
+        hideLoader();
+    }
+
+    await addAccountToState(email, token);
+    showToast(`Adresse ${email} créée !`, 'success');
+    return getActiveAccount();
 }
 
 // ============================================================
@@ -235,11 +307,7 @@ async function migrateAccountsTokens() {
         if (acc.token && !acc.needsRegister) continue;
         const token = acc.token || generateToken();
         try {
-            await workerFetch('/register', {
-                method: 'POST',
-                token,
-                body: { email: acc.email }
-            });
+            await registerAddress(acc.email, token);
             acc.token = token;
             acc.needsRegister = false;
             acc.invalid = false;
@@ -258,6 +326,68 @@ async function migrateAccountsTokens() {
         }
     }
     if (changed) saveAccounts(state.accounts);
+}
+
+// ============================================================
+// UI ADRESSE PERSONNALISÉE (injectée dynamiquement)
+// ============================================================
+function setupCustomAddressUi() {
+    if (state.customUiReady) return;
+    const emailCard = document.querySelector('.email-card');
+    const actions = document.querySelector('.email-actions');
+    if (!emailCard || !actions) return;
+    if (document.getElementById('custom-address-box')) { state.customUiReady = true; return; }
+
+    const box = document.createElement('div');
+    box.id = 'custom-address-box';
+    box.style.cssText = `
+        margin-top: 12px;
+        padding: 10px;
+        background: rgba(255,255,255,0.12);
+        border: 1px solid rgba(255,255,255,0.3);
+        border-radius: 10px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+    `;
+    box.innerHTML = `
+        <input id="custom-local-input" type="text" placeholder="mon.adresse"
+            autocomplete="off" spellcheck="false"
+            style="flex:1; min-width:140px; padding:10px 12px; border:none; border-radius:8px; font-size:14px; color:#0f172a; outline:none; background:#ffffff;">
+        <span style="color:#ffffff; font-size:13px; font-weight:600;">@${CUSTOM_DOMAIN}</span>
+        <button id="btn-create-custom" type="button"
+            style="padding:10px 14px; border:none; border-radius:8px; background:#ffffff; color:#5b21b6; font-weight:700; font-size:13px; cursor:pointer;">
+            Créer
+        </button>
+    `;
+
+    actions.parentNode.insertBefore(box, actions.nextSibling);
+
+    const input = document.getElementById('custom-local-input');
+    const btn = document.getElementById('btn-create-custom');
+
+    const submit = async () => {
+        const value = input.value;
+        if (!value.trim()) { showToast('Entrez le nom de votre adresse', 'error'); return; }
+        btn.disabled = true;
+        const old = btn.textContent;
+        btn.textContent = '...';
+        try {
+            const acc = await createCustomAddress(value);
+            if (acc) input.value = '';
+        } finally {
+            btn.disabled = false;
+            btn.textContent = old;
+        }
+    };
+
+    btn.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); submit(); }
+    });
+
+    state.customUiReady = true;
 }
 
 // ============================================================
@@ -803,7 +933,8 @@ async function init() {
         }
     });
 
-    // Migration : attribue un jeton aux anciennes adresses
+    setupCustomAddressUi();
+
     if (state.accounts.length > 0) {
         showLoader();
         try {
