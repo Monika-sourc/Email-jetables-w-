@@ -1,5 +1,5 @@
 // ============================================================
-// MAILJET - Email Jetable Gratuit (Domaine personnalisé + Réponse)
+// MAILJET - Email Jetable Gratuit (Domaine personnalisé + Réponse + Auth token)
 // API : Cloudflare Worker + D1 + Resend sur zenpaybj.xyz
 // ============================================================
 
@@ -63,6 +63,12 @@ function escapeHtml(str) {
     }[m]));
 }
 
+function generateToken() {
+    const bytes = new Uint8Array(32);
+    crypto.getRandomValues(bytes);
+    return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
 // ============================================================
 // STOCKAGE LOCAL
 // ============================================================
@@ -108,11 +114,26 @@ function generateLocalPart() {
     return `${name}${sep}${word}${num}`;
 }
 
-function createNewAddress() {
+async function createNewAddress() {
     const email = `${generateLocalPart()}@${CUSTOM_DOMAIN}`;
+    const token = generateToken();
+
+    try {
+        await workerFetch('/register', {
+            method: 'POST',
+            token,
+            body: { email }
+        });
+    } catch (err) {
+        console.error('Erreur inscription adresse:', err);
+        showToast(err.message || 'Impossible de créer une adresse', 'error');
+        return null;
+    }
+
     const account = {
         email,
         provider: 'custom',
+        token,
         createdAt: Date.now(),
         lastUsed: Date.now(),
         invalid: false
@@ -147,6 +168,7 @@ async function workerFetch(path, options = {}) {
         }
     };
 
+    if (options.token) config.headers['X-Auth-Token'] = options.token;
     if (options.body !== undefined) {
         config.headers['Content-Type'] = 'application/json';
         config.body = JSON.stringify(options.body);
@@ -183,28 +205,59 @@ async function workerFetch(path, options = {}) {
     return data;
 }
 
-async function getMessagesFromWorker(email) {
-    const data = await workerFetch(`/messages?to=${encodeURIComponent(email)}`);
+async function getMessagesFromWorker(email, token) {
+    const data = await workerFetch(`/messages?to=${encodeURIComponent(email)}`, { token });
     return Array.isArray(data.messages) ? data.messages : [];
 }
 
-async function getMessageFromWorker(id) {
-    return workerFetch(`/message?id=${encodeURIComponent(id)}`);
+async function getMessageFromWorker(id, email, token) {
+    return workerFetch(`/message?id=${encodeURIComponent(id)}&to=${encodeURIComponent(email)}`, { token });
 }
 
-async function markMessageAsSeenWorker(id) {
-    return workerFetch(`/message/seen?id=${encodeURIComponent(id)}`, { method: 'PATCH' });
+async function markMessageAsSeenWorker(id, email, token) {
+    return workerFetch(`/message/seen?id=${encodeURIComponent(id)}&to=${encodeURIComponent(email)}`, { method: 'PATCH', token });
 }
 
-async function deleteMessageWorker(id) {
-    return workerFetch(`/message?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+async function deleteMessageWorker(id, email, token) {
+    return workerFetch(`/message?id=${encodeURIComponent(id)}&to=${encodeURIComponent(email)}`, { method: 'DELETE', token });
 }
 
-async function sendReplyFromWorker(payload) {
-    return workerFetch('/send', {
-        method: 'POST',
-        body: payload
-    });
+async function sendReplyFromWorker(payload, token) {
+    return workerFetch('/send', { method: 'POST', body: payload, token });
+}
+
+// ============================================================
+// MIGRATION : ajoute un token aux anciennes adresses
+// ============================================================
+async function migrateAccountsTokens() {
+    let changed = false;
+    for (const acc of state.accounts) {
+        if (acc.token && !acc.needsRegister) continue;
+        const token = acc.token || generateToken();
+        try {
+            await workerFetch('/register', {
+                method: 'POST',
+                token,
+                body: { email: acc.email }
+            });
+            acc.token = token;
+            acc.needsRegister = false;
+            acc.invalid = false;
+            changed = true;
+        } catch (err) {
+            if (err.status === 409) {
+                acc.token = token;
+                acc.needsRegister = false;
+                acc.invalid = true;
+                changed = true;
+            } else {
+                acc.token = token;
+                acc.needsRegister = true;
+                changed = true;
+            }
+        }
+    }
+    if (changed) saveAccounts(state.accounts);
 }
 
 // ============================================================
@@ -268,8 +321,8 @@ function openReplyBox() {
         showToast("Impossible de répondre : expéditeur inconnu", 'error');
         return;
     }
-    if (!account) {
-        showToast("Aucune adresse active", 'error');
+    if (!account || !account.token) {
+        showToast("Aucune adresse active valide", 'error');
         return;
     }
 
@@ -329,7 +382,7 @@ async function sendCurrentReply() {
             subject,
             text: replyText,
             replyTo: account.email
-        });
+        }, account.token);
         showToast('Réponse envoyée !', 'success');
         textarea.value = '';
         closeReplyBox();
@@ -351,13 +404,17 @@ async function refreshMessages(silent = false) {
 
     const account = getActiveAccount();
     if (!account) return;
+    if (!account.token) {
+        if (!silent) updateStatus('error', 'Adresse non initialisée. Rechargez la page.');
+        return;
+    }
     const startEmail = account.email;
 
     state.isRefreshing = true;
     if (!silent) document.getElementById('btn-refresh')?.classList.add('spinning');
 
     try {
-        const messages = await getMessagesFromWorker(account.email);
+        const messages = await getMessagesFromWorker(account.email, account.token);
 
         if (state.activeEmail !== startEmail) return;
 
@@ -375,6 +432,11 @@ async function refreshMessages(silent = false) {
         updateStatus('ok');
     } catch (err) {
         console.error('Erreur rafraîchissement:', err);
+        if (err.status === 403 && account) {
+            account.invalid = true;
+            saveAccounts(state.accounts);
+            renderAccounts();
+        }
         if (!silent) updateStatus('error', err.message || 'Erreur réseau');
     } finally {
         state.isRefreshing = false;
@@ -438,7 +500,8 @@ function renderActiveEmail() {
         return;
     }
     emailEl.textContent = account.email;
-    updateStatus('ok');
+    if (account.invalid) updateStatus('error', 'Adresse inaccessible');
+    else updateStatus('ok');
 }
 
 function renderMessages() {
@@ -498,9 +561,10 @@ function renderAccounts() {
 
     list.innerHTML = state.accounts.map(acc => {
         const isActive = acc.email === state.activeEmail;
+        const isInvalid = acc.invalid === true;
         return `
             <div class="account-item ${isActive ? 'active' : ''}" data-email="${escapeHtml(acc.email)}">
-                <div class="account-item-email">${escapeHtml(acc.email)}</div>
+                <div class="account-item-email">${escapeHtml(acc.email)}${isInvalid ? ' <i class="fa-solid fa-triangle-exclamation" style="color:#f59e0b;" title="Adresse non valide"></i>' : ''}</div>
                 <div class="account-item-actions">
                     ${!isActive ? `<button class="account-item-switch" data-action="switch">Utiliser</button>` : ''}
                     <button class="account-item-btn" data-action="copy" title="Copier"><i class="fa-regular fa-copy"></i></button>
@@ -525,13 +589,16 @@ function renderAccounts() {
 async function openMessage(messageId) {
     showLoader();
     try {
-        const msg = await getMessageFromWorker(messageId);
+        const account = getActiveAccount();
+        if (!account || !account.token) throw new Error('Aucune adresse active valide');
+
+        const msg = await getMessageFromWorker(messageId, account.email, account.token);
         state.currentMessageId = messageId;
         state.currentMessage = msg;
 
         if (!msg.seen) {
             try {
-                await markMessageAsSeenWorker(messageId);
+                await markMessageAsSeenWorker(messageId, account.email, account.token);
                 const localMsg = state.messages.find(m => m.id === messageId);
                 if (localMsg) localMsg.seen = true;
                 renderMessages();
@@ -618,9 +685,15 @@ async function deleteCurrentMessage() {
     if (!state.currentMessageId) return;
     if (!confirm('Supprimer ce message ?')) return;
 
+    const account = getActiveAccount();
+    if (!account || !account.token) {
+        showToast('Aucune adresse active valide', 'error');
+        return;
+    }
+
     showLoader();
     try {
-        await deleteMessageWorker(state.currentMessageId);
+        await deleteMessageWorker(state.currentMessageId, account.email, account.token);
         state.messages = state.messages.filter(m => m.id !== state.currentMessageId);
         state.currentMessageId = null;
         state.currentMessage = null;
@@ -673,7 +746,7 @@ async function deleteAccount(email) {
             state.currentMessage = null;
             renderActiveEmail();
             renderMessages();
-            createNewAddress();
+            await createNewAddress();
         }
     }
 
@@ -697,12 +770,11 @@ function copyActiveEmail() {
 // ============================================================
 async function init() {
     state.accounts = loadAccounts().filter(a => a.provider === 'custom' || (a.email && a.email.endsWith('@' + CUSTOM_DOMAIN)));
-    saveAccounts(state.accounts);
     renderAccounts();
 
     document.getElementById('btn-copy').addEventListener('click', copyActiveEmail);
     document.getElementById('email-display').addEventListener('click', copyActiveEmail);
-    document.getElementById('btn-new').addEventListener('click', createNewAddress);
+    document.getElementById('btn-new').addEventListener('click', () => createNewAddress());
     document.getElementById('btn-refresh').addEventListener('click', () => refreshMessages());
     document.getElementById('btn-accounts').addEventListener('click', () => {
         renderAccounts();
@@ -731,12 +803,23 @@ async function init() {
         }
     });
 
+    // Migration : attribue un jeton aux anciennes adresses
+    if (state.accounts.length > 0) {
+        showLoader();
+        try {
+            await migrateAccountsTokens();
+        } finally {
+            hideLoader();
+        }
+        renderAccounts();
+    }
+
     if (state.accounts.length > 0) {
         state.activeEmail = state.accounts[0].email;
         renderActiveEmail();
         await refreshMessages();
     } else {
-        createNewAddress();
+        await createNewAddress();
     }
 
     startAutoRefresh();
